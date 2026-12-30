@@ -15,6 +15,8 @@ public struct InstallOptions: Sendable {
     public var offline = false
     /// Fetch the latest version of catalogs that are not pinned to a revision.
     public var updateSources = false
+    /// Resolve declared branches and version ranges again, ignoring their previous pins.
+    public var updatePackages = false
     /// Accepted for compatibility: script file lists are read wherever the Podfile says they are.
     public var allowExternalFileLists = false
 
@@ -302,6 +304,29 @@ public struct Installer: Sendable {
             in: project.path.deletingLastPathComponent())
     }
 
+    private func resolveUpdates(_ packages: [Package], project: XcodeProject, original: Data?) throws {
+        let locations = Set(packages.compactMap { package -> String? in
+            guard case .remote(let url) = package.location, let requirement = package.requirement else { return nil }
+            switch requirement {
+            case .exact, .revision: return nil
+            case .range, .upToNextMajor, .upToNextMinor, .branch: return PackageLocation.fetchIdentity(url)
+            }
+        })
+        let arguments = ["xcodebuild", "-resolvePackageDependencies"]
+        guard !locations.isEmpty else { return try resolvePackages(arguments, project: project) }
+        let file = PackageResolved.location(project: project.path)
+        if let original {
+            let input = try PackageResolved.unlocking(locations, in: original, file: file)
+            if input != original { try FileTree.replace(file, with: input) }
+        }
+        // Xcode also consults SourcePackages/workspace-state.json when a pin is
+        // absent. A fresh checkout directory avoids reusing that old selection.
+        let checkout = FileManager.default.temporaryDirectory.appendingPathComponent("SwiftPods-update-" + UUID().uuidString)
+        try FileManager.default.createDirectory(at: checkout, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: checkout) }
+        try resolvePackages(arguments + ["-clonedSourcePackagesDirPath", checkout.path], project: project)
+    }
+
     private static func firstMissingResolvedDirectory(in project: URL) -> URL? {
         let components = ["project.xcworkspace", "xcshareddata", "swiftpm"]
         return components.indices.map { project.appendingPathComponent(components[...$0].joined(separator: "/")) }
@@ -440,26 +465,12 @@ public struct Installer: Sendable {
             return (path, manifest.packages.filter { used.contains($0.identity) })
         })
         var projects = try loadProjects(projectPaths)
-        let compileOnlyTargets = Dictionary(uniqueKeysWithValues: projectPaths.map { path in
-            (path, Set(targetsByProject[path]!.filter { $0.products.contains { !$0.link } }.map(\.name)))
-        })
-        let packageModulesByTarget = Dictionary(uniqueKeysWithValues: projectPaths.map { path in
-            let staticLibraries = Set(projects[path]!.nativeTargets.compactMap {
-                $0.productType == "com.apple.product-type.library.static" ? $0.name : nil
-            })
-            let modules = Dictionary(uniqueKeysWithValues: targetsByProject[path]!.map { target in
-                let names = staticLibraries.contains(target.name)
-                    ? Array(Set(target.products.filter(\.link).map { DependencyPackage.moduleName($0.product) })).sorted()
-                    : []
-                return (target.name, names)
-            })
-            return (path, modules)
-        })
         // Targets embedding a framework target from the Podfile also receive an embedding phase.
-        let embedders = Dictionary(uniqueKeysWithValues: projectPaths.map { path in
+        let embedded = Dictionary(uniqueKeysWithValues: projectPaths.map { path in
             let names = Set(targetsByProject[path]!.map(\.name))
-            return (path, ProjectIntegration.embeddingTargets(projects[path]!, of: names))
+            return (path, ProjectIntegration.embeddedFrameworks(projects[path]!, of: names))
         })
+        let embedders = embedded.mapValues { $0.keys.sorted() }
         let applicationRuntimeSearchPaths = Dictionary(uniqueKeysWithValues: projectPaths.map { path in
             let project = projects[path]!
             let declaredPlatforms = Dictionary(uniqueKeysWithValues: targetsByProject[path]!.map { ($0.name, $0.platform) })
@@ -598,21 +609,96 @@ public struct Installer: Sendable {
                 }
             }
 
-            // Both generated packages support the lowest deployment target any target has.
-            var platforms: [Platform] = []
-            for path in projectPaths {
-                for target in targetsByProject[path]! {
-                    guard let platform = Self.platform(of: target, in: projects[path]!) else { continue }
-                    if let index = platforms.firstIndex(where: { $0.name == platform.name }) {
-                        let current = platforms[index].deploymentTarget.flatMap(Version.init)
-                        if let new = platform.deploymentTarget.flatMap(Version.init), current.map({ new < $0 }) ?? true {
-                            platforms[index] = platform
-                        }
-                    } else {
-                        platforms.append(platform)
-                    }
+            let dependencyRoot = generated.appendingPathComponent(DependencyPackage.directoryName, isDirectory: true)
+            let targetCounts = Dictionary(manifest.targets.map { ($0.name, 1) }, uniquingKeysWith: +)
+            func productBase(_ target: Target, _ path: String) -> String {
+                targetCounts[target.name]! > 1 ? projectFolders[path]! + "-" + target.name : target.name
+            }
+            let modules = try DependencyPackage.modules(for: projectPaths.flatMap { path in
+                targetsByProject[path]!.map { productBase($0, path) }
+            })
+            func dependencyDirectory(_ base: String) -> URL {
+                let module = modules[DependencyPackage.productName(base)]!
+                let name = DependencyPackage.folderName(linkedModule: module)
+                return dependencyRoot.appendingPathComponent(name, isDirectory: true)
+            }
+            func localDirectory(_ package: Package) -> URL? {
+                switch package.location {
+                case .local(let relative): directory.appendingPathComponent(relative)
+                case .pinnedOverride: generated.appendingPathComponent(overridesName).appendingPathComponent(package.identity)
+                case .remote: nil
                 }
             }
+
+            // Only consult SDK manifests if a required xcconfig is missing. SwiftPM
+            // evaluates the package's actual platform declarations without resolving
+            // dependencies. Keep its temporary files out of the user's packages.
+            var sdkPlatforms: [URL: [PackagePlatform]] = [:]
+            func recoveryVersions(_ name: PlatformName, for target: Target, in path: String) throws -> (previous: String?, sdk: String?) {
+                let root = dependencyDirectory(productBase(target, path))
+                let previous = DependencyPackage.installedVersion(name, at: root)
+                var remote = false
+                let products = Set(target.products.map(\.package))
+                var minimum: String?
+                for package in packagesByProject[path]! where products.contains(package.identity) {
+                    guard var folder = localDirectory(package) else {
+                        remote = true
+                        continue
+                    }
+                    if package.isOverride && !overridesMatch {
+                        folder = generatedRoot.staged(overridesName).appendingPathComponent(package.identity)
+                    }
+                    if sdkPlatforms[folder] == nil {
+                        let scratch = generatedRoot.staged("swiftpm-" + UUID().uuidString)
+                        do {
+                            sdkPlatforms[folder] = try packagePlatforms(at: folder, scratch: scratch)
+                        } catch {
+                            try Interruption.check()
+                            sdkPlatforms[folder] = []
+                            notes.append("warning: Cannot determine the deployment target of \(package.identity). "
+                                + "Run swiftpods install again after restoring the xcconfig.")
+                        }
+                    }
+                    for sdk in sdkPlatforms[folder] ?? [] where sdk.platformName == name.rawValue {
+                        if let version = Version(sdk.version), minimum.flatMap(Version.init).map({ $0 < version }) ?? true {
+                            minimum = sdk.version
+                        }
+                    }
+                }
+                if remote && previous == nil {
+                    notes.append("warning: Missing xcconfig for \(target.name) and no previous deployment target. "
+                        + "If a remote SDK requires a higher version, restore the xcconfig and rerun swiftpods install.")
+                }
+                return (previous, minimum)
+            }
+
+            // Only the shared binary package needs a common lower bound. A SwiftPM
+            // wrapper must have the deployment target of the native target linking it.
+            var binaryPlatforms: [PlatformName: Platform] = [:]
+            var targetPlatforms: [String: [String: Platform]] = [:]
+            var bridgeTargets: [String: Set<String>] = [:]
+            for path in projectPaths {
+                let project = projects[path]!
+                let staticLibraries = Set(project.nativeTargets.filter {
+                    $0.productType == "com.apple.product-type.library.static"
+                }.map(\.name))
+                for target in targetsByProject[path]! {
+                    if !target.products.isEmpty && (staticLibraries.contains(target.name) || target.products.contains(where: { !$0.link })) {
+                        bridgeTargets[path, default: []].insert(target.name)
+                    }
+                    let platform = try Self.platform(of: target, in: project) { name in
+                        try recoveryVersions(name, for: target, in: path)
+                    }
+                    guard let platform else { continue }
+                    targetPlatforms[path, default: [:]][target.name] = platform
+                    let current = binaryPlatforms[platform.name]?.deploymentTarget.flatMap(Version.init)
+                    if let current {
+                        guard let version = platform.deploymentTarget.flatMap(Version.init), version < current else { continue }
+                    }
+                    binaryPlatforms[platform.name] = platform
+                }
+            }
+            let platforms = PlatformName.allCases.compactMap { binaryPlatforms[$0] }
 
             // Binaries become one generated local package.
             let binaryDirectory = generated.appendingPathComponent(BinaryPackage.directoryName, isDirectory: true)
@@ -626,50 +712,38 @@ public struct Installer: Sendable {
                         binary: binary, xcframeworks: contents.xcframeworks, resources: contents.resources,
                         xcframeworkPaths: contents.xcframeworkPaths, resourcePaths: contents.resourcePaths))
                 }
-                let package = try BinaryPackage(entries: binaryEntries, platforms: platforms)
-                try package.validate()
-                if !package.isInstalled(at: binaryDirectory) {
-                    notes += try package.render(into: generatedRoot.staged(BinaryPackage.directoryName))
-                    staged.append(BinaryPackage.directoryName)
-                }
-            } else if FileTree.exists(binaryDirectory) {
-                obsolete.append(BinaryPackage.directoryName)
             }
-            // Binary SDKs go through one generated package. Swift package products are attached directly to Xcode
-            // targets below: a transitive dependency of a wrapper package is not visible to Objective-C/Objective-C++
-            // compilation, even though Swift can import it.
-            let dependencyDirectory = generated.appendingPathComponent(DependencyPackage.directoryName, isDirectory: true)
-            let targetCounts = Dictionary(projectPaths.flatMap { path in targetsByProject[path]!.map { ($0.name, 1) } }, uniquingKeysWith: +)
-            func productBase(_ target: Target, _ path: String) -> String {
-                targetCounts[target.name]! > 1 ? projectFolders[path]! + "-" + target.name : target.name
+            // Xcode 26.2 can crash when a transitive binary package loses its folder reference during
+            // resolution. Keep a valid local package even when the last SDK is removed.
+            let binaries = try BinaryPackage(entries: binaryEntries, platforms: platforms)
+            if !binaries.isInstalled(at: binaryDirectory) {
+                notes += try binaries.render(into: generatedRoot.staged(BinaryPackage.directoryName))
+                staged.append(BinaryPackage.directoryName)
             }
-            var productSpecifications: [(name: String, dependencies: [(product: String, package: String)])] = []
+
+            var dependencyFiles: [String: String] = [:]
             for path in projectPaths {
                 for target in targetsByProject[path]! {
-                    let linked = DependencyPackage.productName(productBase(target, path))
-                    productSpecifications.append((
-                        name: linked,
-                        dependencies: target.binaries.map { ($0, BinaryPackage.directoryName) }))
+                    let base = productBase(target, path)
+                    let root = dependencyDirectory(base)
+                    let used = Set(target.products.map(\.package) + (target.packageOverrides ?? []))
+                    let packages = packagesByProject[path]!.filter { used.contains($0.identity) }
+                    let remote: [DependencyPackage.Remote] = packages.compactMap { package in
+                        guard case .remote(let url) = package.location else { return nil }
+                        return .init(url: url, requirement: package.requirement!)
+                    }
+                    var local = packages.compactMap(localDirectory)
+                    if !target.binaries.isEmpty { local.append(binaryDirectory) }
+                    let dependencies = DependencyPackage(
+                        name: root.lastPathComponent, platform: targetPlatforms[path]?[target.name],
+                        remote: remote, local: local.map { Paths.relative(from: root, to: $0) },
+                        base: base, target: target, modules: modules)
+                    for (relative, text) in dependencies.files() {
+                        dependencyFiles[Paths.relative(from: dependencyRoot, to: root.appendingPathComponent(relative))] = text
+                    }
                 }
             }
-            let productNames = productSpecifications.map(\.name)
-            guard Set(productNames).count == productNames.count else {
-                throw SwiftPodsError("Targets produce duplicate SwiftPods package products")
-            }
-            let moduleGroups = Dictionary(grouping: productNames) { Self.fileSystemKey(DependencyPackage.moduleName($0)) }
-            let products = productSpecifications.map { specification in
-                let base = DependencyPackage.moduleName(specification.name)
-                let module = moduleGroups[Self.fileSystemKey(base)]!.count == 1 ? base : base + "_" + Self.shortDigest(specification.name)
-                return DependencyPackage.Product(name: specification.name, module: module, dependencies: specification.dependencies)
-            }
-            guard Set(products.map { Self.fileSystemKey($0.module) }).count == products.count else {
-                throw SwiftPodsError("Targets produce colliding Swift module names after disambiguation")
-            }
-            let dependencies = DependencyPackage(
-                platforms: platforms,
-                local: usesBinaries ? [Paths.relative(from: dependencyDirectory, to: binaryDirectory)] : [],
-                products: products)
-            try stage(DependencyPackage.directoryName, dependencies.files())
+            try stage(DependencyPackage.directoryName, dependencyFiles)
 
             // Build settings become one xcconfig per declared target. Application embedders outside the Podfile also get
             // the runtime search path required for frameworks copied into their bundle by the Finish phase.
@@ -681,17 +755,15 @@ public struct Installer: Sendable {
                 for name in targetNames[path]! {
                     let target = declared[name]
                     let runtimeSearchPaths = applicationRuntimeSearchPaths[path]?[name]
-                    guard target != nil || runtimeSearchPaths != nil else { continue }
                     let file = settingsDirectory.appendingPathComponent(projectFolders[path]!)
                         .appendingPathComponent(targetFolders[path]![name]! + ".xcconfig")
                     settingsFiles[path, default: [:]][name] = file
                     settingsTexts[Paths.relative(from: settingsDirectory, to: file)] = Self.xcconfig(
                         target?.settings ?? [], runtimeSearchPaths: runtimeSearchPaths,
-                        packageModuleBridge: !(packageModulesByTarget[path]?[name] ?? []).isEmpty,
-                        compileOnlyPackages: compileOnlyTargets[path]!.contains(name))
+                        linkedModules: target?.products.isEmpty == false, packageModuleBridge: bridgeTargets[path]?.contains(name) == true,
+                        embedsFrameworks: embedded[path]?[name] != nil)
                 }
             }
-            try stage("Settings", settingsTexts)
 
             // Script phases, binary resources and the check that the installation is current run from generated scripts.
             let scriptsDirectory = generated.appendingPathComponent(TargetScripts.directoryName, isDirectory: true)
@@ -748,6 +820,24 @@ public struct Installer: Sendable {
             let freshnessPaths = freshnessFiles.map(\.path)
             var scriptLocations: [String: [String: TargetScripts.Locations]] = [:]
             // Targets that embed a framework target of the Podfile embed its dynamic frameworks; they need not be in the Podfile.
+            let entries = Dictionary(uniqueKeysWithValues: binaryEntries.map { ($0.binary.name, $0) })
+            var dynamicFrameworks: [String: Set<String>] = [:]
+            func frameworks(for binaries: [String]) throws -> Set<String> {
+                var result = Set<String>()
+                var pending = binaries
+                var visited = Set<String>()
+                while let name = pending.popLast() {
+                    guard visited.insert(name).inserted, let entry = entries[name] else { continue }
+                    pending += entry.binary.dependencies
+                    if dynamicFrameworks[name] == nil {
+                        var names = Set<String>()
+                        for artifact in entry.xcframeworks { names.formUnion(try FrameworkRepair.dynamicFrameworks(in: artifact)) }
+                        dynamicFrameworks[name] = names
+                    }
+                    result.formUnion(dynamicFrameworks[name]!)
+                }
+                return result
+            }
             for path in projectPaths {
                 let projectDirectory = projects[path]!.sourceRoot
                 func locate(_ name: String) -> (URL, TargetScripts.Locations) {
@@ -759,6 +849,14 @@ public struct Installer: Sendable {
                     scriptLocations[path, default: [:]][name] = locations
                     return (targetDirectory, locations)
                 }
+                func embedding(for host: String) throws -> TargetScripts.Embedding? {
+                    guard let products = embedded[path]?[host] else { return nil }
+                    let targets = targetsByProject[path]!
+                    let hostFrameworks = try frameworks(for: targets.first { $0.name == host }?.binaries ?? [])
+                    let dependencies = try frameworks(for: targets.filter { products[$0.name] != nil }.flatMap(\.binaries))
+                    return .init(products: Set(products.values).union(hostFrameworks).sorted(),
+                                 binaries: dependencies.subtracting(hostFrameworks).sorted())
+                }
                 for target in targetsByProject[path]! {
                     let (targetDirectory, locations) = locate(target.name)
                     let resources = binaryEntries.filter { target.binaries.contains($0.binary.name) }.flatMap { entry in
@@ -769,10 +867,9 @@ public struct Installer: Sendable {
                     }
                     let fileLists = fileListsByTarget[path]?[target.name] ?? [:]
                     let files = TargetScripts.files(
-                        scripts: target.scriptPhases, resources: resources, embedsFrameworks: embedders[path]!.contains(target.name),
+                        scripts: target.scriptPhases, resources: resources, embedding: try embedding(for: target.name),
                         signed: freshnessPaths,
-                        fileLists: fileLists, packageModules: packageModulesByTarget[path]?[target.name] ?? [],
-                        compileOnlyPackages: compileOnlyTargets[path]!.contains(target.name), paths: locations)
+                        fileLists: fileLists, packageModuleBridge: bridgeTargets[path]?.contains(target.name) == true, paths: locations)
                     for (relative, text) in files {
                         scriptFiles[Paths.relative(from: scriptsDirectory, to: targetDirectory.appendingPathComponent(relative))] = text
                     }
@@ -780,7 +877,8 @@ public struct Installer: Sendable {
                 let declared = Set(targetsByProject[path]!.map(\.name))
                 for name in embedders[path]! where !declared.contains(name) {
                     let (targetDirectory, locations) = locate(name)
-                    let files = TargetScripts.files(scripts: [], resources: [], embedsFrameworks: true, signed: [], fileLists: [:], paths: locations)
+                    let files = TargetScripts.files(
+                        scripts: [], resources: [], embedding: try embedding(for: name), signed: [], fileLists: [:], paths: locations)
                     for (relative, text) in files where relative.hasPrefix(TargetScripts.Phase.finish.file + ".") {
                         scriptFiles[Paths.relative(from: scriptsDirectory, to: targetDirectory.appendingPathComponent(relative))] = text
                     }
@@ -792,13 +890,15 @@ public struct Installer: Sendable {
             for path in projectPaths {
                 var project = projects[path]!
                 let projectDirectory = project.sourceRoot
-                let relative = Paths.relative(from: projectDirectory, to: dependencyDirectory)
-                // A file reference to the package folder rather than an XCLocalSwiftPackageReference: Xcode 26.2 crashes
-                // resolving a graph that shrinks, as Firebase's does, when the project holds the latter.
-                let package = ProjectPlan.PackageReference(key: "package:local:" + relative, object: [
-                    "isa": "PBXFileReference", "lastKnownFileType": "wrapper", "name": .string(DependencyPackage.directoryName),
-                    "path": .string(relative), "sourceTree": "SOURCE_ROOT",
-                ])
+                // Folder references avoid Xcode 26.2 crashes on a shrinking graph. Sort
+                // the packages independently of the order of target declarations.
+                func packageReference(_ root: URL) -> ProjectPlan.PackageReference {
+                    let relative = Paths.relative(from: projectDirectory, to: root)
+                    return .init(key: "package:local:" + relative, object: [
+                        "isa": "PBXFileReference", "lastKnownFileType": "wrapper",
+                        "name": .string(root.lastPathComponent), "path": .string(relative), "sourceTree": "SOURCE_ROOT",
+                    ])
+                }
                 func phasePlan(_ phase: TargetScripts.Phase, _ target: String) -> ProjectPlan.PhasePlan {
                     let locations = scriptLocations[path]![target]!
                     return ProjectPlan.PhasePlan(
@@ -807,80 +907,54 @@ public struct Installer: Sendable {
                         outputFileLists: [TargetScripts.fileList(phase, outputs: true, paths: locations)], position: phase.position)
                 }
                 let targets = targetsByProject[path]!
-                var packagesByIdentity: [String: ProjectPlan.PackageReference] = [:]
                 var plan = ProjectPlan()
-                plan.packages = [package]
-                if usesBinaries {
-                    // Xcode 26.2 also needs a folder reference for the binary package reached through the generated
-                    // dependency container. Leaving that local package implicit can crash dependency-group updates.
-                    let relative = Paths.relative(from: projectDirectory, to: binaryDirectory)
-                    plan.packages.append(.init(key: "package:local:" + relative, object: [
-                        "isa": "PBXFileReference", "lastKnownFileType": "wrapper",
-                        "name": .string(BinaryPackage.directoryName), "path": .string(relative), "sourceTree": "SOURCE_ROOT",
-                    ]))
-                }
+                let packages = Dictionary(uniqueKeysWithValues: targets.map { target in
+                    (target.name, packageReference(dependencyDirectory(productBase(target, path))))
+                })
+                plan.packages = packages.values.sorted { $0.key < $1.key } + [packageReference(binaryDirectory)]
+                // Continue detecting user-owned references for --adopt, without recreating direct edges.
                 for declared in packagesByProject[path]! {
                     switch declared.location {
-                    case .remote(let url):
-                        let key = "package:" + PackageLocation.canonical(url)
-                        let reference = ProjectPlan.PackageReference(key: key, object: [
-                            "isa": "XCRemoteSwiftPackageReference", "repositoryURL": .string(url),
-                            "requirement": Self.requirement(declared.requirement!),
-                        ])
-                        packagesByIdentity[declared.identity] = reference
-                        plan.packages.append(reference)
-                    case .local, .pinnedOverride:
-                        let declaredPath: String
-                        switch declared.location {
-                        case .local(let path): declaredPath = path
-                        default: declaredPath = Self.generatedDirectory + "/" + overridesName + "/" + declared.identity
-                        }
-                        let relative = Paths.relative(
-                            from: projectDirectory, to: directory.appendingPathComponent(declaredPath))
-                        let key = "package:local:" + relative
-                        let reference = ProjectPlan.PackageReference(key: key, object: [
-                            "isa": "PBXFileReference", "lastKnownFileType": "wrapper",
-                            "name": .string(declared.name), "path": .string(relative), "sourceTree": "SOURCE_ROOT",
-                        ])
-                        packagesByIdentity[declared.identity] = reference
-                        plan.packages.append(reference)
+                    case .remote(let url), .pinnedOverride(let url, _, _):
+                        plan.managedPackageKeys.insert("package:" + PackageLocation.canonical(url))
+                    case .local: break
+                    }
+                    if let local = localDirectory(declared) {
+                        plan.managedPackageKeys.insert("package:local:" + Paths.relative(from: projectDirectory, to: local))
                         plan.managedLocalProducts.formUnion(targets.flatMap { $0.products.filter { $0.package == declared.identity }.map(\.product) })
                     }
                 }
                 for target in targets {
                     let base = productBase(target, path)
-                    let staticLibrary = project.nativeTargets.contains {
-                        $0.name == target.name && $0.productType == "com.apple.product-type.library.static"
-                    }
-                    // An empty binary container has no code for a static archive. Keep its build dependency,
-                    // avoiding libtool warnings about its empty object when all SDK uses are compile-only.
-                    let linkContainer = !staticLibrary || !target.binaries.isEmpty
-                        || (!target.products.isEmpty && !compileOnlyTargets[path]!.contains(target.name))
-                    var products = [ProjectPlan.Product(package: package, name: DependencyPackage.productName(base), link: linkContainer)]
-                    for product in target.products {
-                        guard let dependencyPackage = packagesByIdentity[product.package] else {
-                            throw SwiftPodsError("Target `\(target.name)` references unknown package `\(product.package)`")
-                        }
-                        products.append(.init(package: dependencyPackage, name: product.product, link: product.link))
-                    }
+                    let package = packages[target.name]!
+                    let products = [
+                        ProjectPlan.Product(package: package, name: DependencyPackage.productName(base), link: true),
+                        ProjectPlan.Product(package: package, name: DependencyPackage.compileOnlyName(base), link: false),
+                    ]
                     plan.targets.append(.init(
                         name: target.name, products: products, phases: TargetScripts.Phase.allCases.map { phasePlan($0, target.name) },
-                        settingsFile: Paths.relative(from: projectDirectory, to: settingsFiles[path]![target.name]!),
-                        hasSettings: !target.settings.isEmpty || !(packageModulesByTarget[path]?[target.name] ?? []).isEmpty
-                            || applicationRuntimeSearchPaths[path]?[target.name] != nil || compileOnlyTargets[path]!.contains(target.name)))
+                        settingsFile: Paths.relative(from: projectDirectory, to: settingsFiles[path]![target.name]!)))
                 }
                 let declared = Set(targets.map(\.name))
                 for name in embedders[path]! where !declared.contains(name) {
                     let settingsFile = settingsFiles[path]?[name].map { Paths.relative(from: projectDirectory, to: $0) }
                     plan.targets.append(.init(
                         name: name, products: [], phases: [phasePlan(.finish, name)],
-                        settingsFile: settingsFile, hasSettings: settingsFile != nil))
+                        settingsFile: settingsFile))
                 }
                 let changes = try ProjectIntegration.apply(
-                    plan, to: &project, adopt: options.adopt, migrateLegacyCrashlyticsPaths: true, notes: &report.notes)
+                    plan, to: &project, adopt: options.adopt, migrateLegacyCrashlyticsPaths: true, notes: &report.notes
+                ) { file, text in
+                    let relative = Paths.relative(from: settingsDirectory, to: file)
+                    guard !relative.hasPrefix("../"), settingsTexts[relative] == nil else {
+                        throw SwiftPodsError("Invalid or duplicate generated configuration", file: file.path)
+                    }
+                    settingsTexts[relative] = text
+                }
                 projects[path] = project
                 report.projects.append(.init(project: path, changes: changes))
             }
+            try stage("Settings", settingsTexts)
             report.notes = notes + report.notes
 
             try Interruption.check()
@@ -925,16 +999,20 @@ public struct Installer: Sendable {
                     }
                     if let resolverError { throw resolverError }
                 }
-            } else if options.resolve {
+            } else if options.resolve || options.updatePackages {
                 for path in projectPaths {
                     let file = PackageResolved.location(project: projects[path]!.path)
                     let created = Self.firstMissingResolvedDirectory(in: projects[path]!.path)
                     let original = FileTree.exists(file) ? try Data(contentsOf: file) : nil
                     resolvedOriginals.append(.init(file: file, data: original, createdDirectory: created))
-                    try resolvePackages(["xcodebuild", "-resolvePackageDependencies"], project: projects[path]!)
-                    // SwiftPM writes no file when nothing has a remote pin.
-                    guard FileManager.default.fileExists(atPath: file.path) else { continue }
-                    let problems = try PackageResolved(contentsOf: file).problems(for: packagesByProject[path]!)
+                    if options.updatePackages {
+                        try resolveUpdates(packagesByProject[path]!, project: projects[path]!, original: original)
+                    } else {
+                        try resolvePackages(["xcodebuild", "-resolvePackageDependencies"], project: projects[path]!)
+                    }
+                    // A missing file is valid only when there are no declared remote dependencies.
+                    let resolved = FileTree.exists(file) ? try PackageResolved(contentsOf: file) : PackageResolved(pins: [])
+                    let problems = resolved.problems(for: packagesByProject[path]!)
                     if !problems.isEmpty {
                         throw SwiftPodsError(
                             "Xcode resolved versions the Podfile does not allow:\n  " + problems.joined(separator: "\n  "), file: file.path)
@@ -1027,21 +1105,9 @@ public struct Installer: Sendable {
         return report
     }
 
-    static func requirement(_ requirement: Requirement) -> PBXValue {
-        switch requirement {
-        case .exact(let version): ["kind": "exactVersion", "version": .string(version.description)]
-        case .upToNextMajor(let version): ["kind": "upToNextMajorVersion", "minimumVersion": .string(version.description)]
-        case .upToNextMinor(let version): ["kind": "upToNextMinorVersion", "minimumVersion": .string(version.description)]
-        case .range(let lower, let upper):
-            ["kind": "versionRange", "minimumVersion": .string(lower.description), "maximumVersion": .string(upper.description)]
-        case .branch(let branch): ["kind": "branch", "branch": .string(branch)]
-        case .revision(let revision): ["kind": "revision", "revision": .string(revision)]
-        }
-    }
-
     static func xcconfig(
-        _ settings: [BuildSetting], runtimeSearchPaths: String? = nil, packageModuleBridge: Bool = false,
-        compileOnlyPackages: Bool = false
+        _ settings: [BuildSetting], runtimeSearchPaths: String? = nil, linkedModules: Bool = false, packageModuleBridge: Bool = false,
+        embedsFrameworks: Bool = false
     ) -> String {
         var lines = ["// Generated by SwiftPods from the Podfile. Do not edit."]
         if let runtimeSearchPaths {
@@ -1055,12 +1121,12 @@ public struct Installer: Sendable {
         for setting in settings {
             lines += (setting.configurations ?? []).map { "\(setting.key)[config=\($0)] = \(setting.value)" }
         }
-        if packageModuleBridge || compileOnlyPackages {
-            lines.append("HEADER_SEARCH_PATHS = $(inherited) \"\(TargetScripts.packageModuleSearchPath)\"")
-        }
-        if compileOnlyPackages {
-            let arguments = TargetScripts.packageCompilerArguments
+        if packageModuleBridge || embedsFrameworks {
             lines.append("USE_RECURSIVE_SCRIPT_INPUTS_IN_SCRIPT_PHASES = YES")
+        }
+        if packageModuleBridge {
+            lines.append("HEADER_SEARCH_PATHS = $(inherited) \"\(TargetScripts.packageModuleSearchPath)\"")
+            let arguments = TargetScripts.packageCompilerArguments
             // Archive redirects OBJROOT below ArchiveIntermediates/<scheme>/IntermediateBuildFilesPath.
             // Resolve its shared PIF cache without assuming a DerivedData location or an ACTION value.
             lines.append("SWIFTPODS_PIF_CACHE_PREFIX_IntermediateBuildFilesPath = ../../../")
@@ -1072,6 +1138,10 @@ public struct Installer: Sendable {
             let packageProducts = "$(BUILD_DIR)/$(CONFIGURATION)$(EFFECTIVE_PLATFORM_NAME)"
             lines.append("FRAMEWORK_SEARCH_PATHS = $(inherited) \"\(packageProducts)\" \"\(packageProducts)/PackageFrameworks\" \"$(BUILT_PRODUCTS_DIR)/PackageFrameworks\"")
             lines.append("SWIFT_INCLUDE_PATHS = $(inherited) \"\(packageProducts)\"")
+        } else if linkedModules {
+            // Xcode imparts the linked product's transitive Clang flags. Direct imports
+            // of a Swift-generated header also need the directory containing that header.
+            lines.append("HEADER_SEARCH_PATHS = $(inherited) \"$(OBJROOT)/GeneratedModuleMaps$(EFFECTIVE_PLATFORM_NAME)\"")
         }
         return lines.joined(separator: "\n") + "\n"
     }
@@ -1167,25 +1237,73 @@ public struct Installer: Sendable {
             .map { String(format: "%02x", $0) }.joined()
     }
 
-    /// The platform a target builds for: the Podfile's, or the deployment target in the project's build settings.
-    static func platform(of target: Target, in project: XcodeProject) -> Platform? {
-        if let platform = target.platform, platform.deploymentTarget != nil { return platform }
-        var settings: [String: PBXValue] = [:]
-        let owners = (project.nativeTargets.first { $0.name == target.name }.map { [$0.id] } ?? []) + [project.rootID]
-        for owner in owners {
-            for id in project.configurations(of: owner).values.sorted() {
-                for (key, value) in project[id]?["buildSettings"]?.dictionary ?? [:] where settings[key] == nil { settings[key] = value }
-            }
+    private struct PackagePlatform: Decodable {
+        let platformName: String
+        let version: String
+    }
+
+    private func packagePlatforms(at directory: URL, scratch: URL) throws -> [PackagePlatform] {
+        struct Description: Decodable {
+            let platforms: [PackagePlatform]
         }
-        let platforms: [(PlatformName, String, String)] = [
-            (.ios, "iphoneos", "IPHONEOS_DEPLOYMENT_TARGET"), (.macos, "macosx", "MACOSX_DEPLOYMENT_TARGET"),
-            (.tvos, "appletvos", "TVOS_DEPLOYMENT_TARGET"), (.watchos, "watchos", "WATCHOS_DEPLOYMENT_TARGET"),
-            (.visionos, "xros", "XROS_DEPLOYMENT_TARGET"),
-        ]
-        let sdk = settings["SDKROOT"]?.string
-        guard let (name, _, key) = platforms.first(where: { $0.0 == target.platform?.name || ($0.1 == sdk && target.platform == nil) }),
-            let version = settings[key]?.string, Version(version) != nil
+        let manifest = directory.appendingPathComponent("Package.swift")
+        guard (try? manifest.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true else {
+            throw SwiftPodsError("Missing package manifest at \(manifest.path)")
+        }
+        let data = try runner.runData(
+            "/usr/bin/xcrun", ["swift", "package", "--package-path", directory.path, "--scratch-path", scratch.path, "dump-package"],
+            in: directory)
+        return try JSONDecoder().decode(Description.self, from: data).platforms
+    }
+
+    /// SwiftPM checks each product against its wrapper. Use the consumer's deployment
+    /// settings, falling back to the Podfile only where Xcode gives no concrete value.
+    private static func platform(
+        of target: Target, in project: XcodeProject, missingBase: (PlatformName) throws -> (previous: String?, sdk: String?)
+    ) rethrows -> Platform? {
+        guard let name = platformName(of: target.name, declared: target.platform, in: project),
+            let native = project.nativeTargets.first(where: { $0.name == target.name })
         else { return target.platform }
-        return Platform(name: name, deploymentTarget: version)
+        let key = switch name {
+        case .ios: "IPHONEOS_DEPLOYMENT_TARGET"
+        case .macos: "MACOSX_DEPLOYMENT_TARGET"
+        case .tvos: "TVOS_DEPLOYMENT_TARGET"
+        case .watchos: "WATCHOS_DEPLOYMENT_TARGET"
+        case .visionos: "XROS_DEPLOYMENT_TARGET"
+        }
+        let inherited = project.configurations(of: project.rootID)
+        var minimum: (version: Version, text: String)?
+        var recovery: (previous: String?, sdk: String?)?
+        for (configuration, id) in project.configurations(of: native.id).sorted(by: { $0.key < $1.key }) {
+            let matching = target.settings.filter { $0.key == key }
+            let conditional = matching.last { $0.configurations?.contains(configuration) == true }
+            let setting = conditional ?? matching.last { $0.configurations == nil }
+            var missing = false
+            func literal(_ text: String?) -> String? {
+                guard let text, Version(text) != nil else { return nil }
+                return text
+            }
+            func base(_ id: String) -> String? {
+                ProjectIntegration.baseDeploymentTarget(key, configuration: id, project: project) { missing = true }
+            }
+            func inline(_ id: String) -> String? {
+                literal(project[id]?["buildSettings"]?.dictionary?[key]?.string)
+            }
+            // Short-circuit at the winning assignment. A missing file at lower
+            // precedence cannot invalidate a concrete target setting.
+            var value = inline(id) ?? literal(setting?.value) ?? base(id)
+                ?? inherited[configuration].flatMap { inline($0) ?? base($0) }
+                ?? target.platform?.deploymentTarget
+            if missing {
+                if recovery == nil { recovery = try missingBase(name) }
+                value = recovery?.previous ?? value
+                if let sdk = recovery?.sdk, let required = Version(sdk), value.flatMap(Version.init).map({ $0 < required }) ?? true {
+                    value = sdk
+                }
+            }
+            guard let text = value, let version = Version(text) else { continue }
+            if minimum.map({ version < $0.version }) ?? true { minimum = (version, text) }
+        }
+        return Platform(name: name, deploymentTarget: minimum?.text ?? target.platform?.deploymentTarget)
     }
 }

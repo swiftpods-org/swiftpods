@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import SwiftPodsKit
 import SwiftPodsTestSupport
@@ -81,14 +82,22 @@ final class EndToEndTests: XCTestCase {
                 target 'App' do
                   use :common
                   spm 'https://github.com/apple/swift-collections.git', revision: '671108c96644956dddcd89dd59c203dcdb36cec7', products: ['DequeModule']
-                  binary 'Answer', path: 'Vendor', linker_flags: ['-ObjC'], system_frameworks: ['Foundation'],
-                         resources: ['Answer.xcframework/ios-arm64-simulator/AnswerRes.bundle']
                   script_phase name: 'Stamp', script: 'echo stamped > "$DERIVED_FILE_DIR/stamp.txt"',
                                output_files: ['$(DERIVED_FILE_DIR)/stamp.txt'], execution_position: :before_compile
                 end
                 """,
             files: [
-                "main.swift": "import Answer\nimport DequeModule\n\nlet values: Deque = [Int(answer())]\nprint(values)\n",
+                "main.swift": """
+                    import AppIntents
+                    import DequeModule
+                    #if HAS_ANSWER
+                    import Answer
+                    let values: Deque = [Int(answer())]
+                    #else
+                    let values: Deque<Int> = []
+                    #endif
+                    print(values)
+                    """,
                 "AnswerSource/answer.c": "int answer(void) { return 42; }\n",
                 "AnswerSource/include/Answer.h": "int answer(void);\n",
                 "AnswerSource/include/module.modulemap": "module Answer {\n  header \"Answer.h\"\n  export *\n}\n",
@@ -109,28 +118,43 @@ final class EndToEndTests: XCTestCase {
         let nestedResource = directory.appendingPathComponent("Vendor/Answer.xcframework/ios-arm64-simulator/AnswerRes.bundle")
         try FileManager.default.createDirectory(at: nestedResource, withIntermediateDirectories: true)
         try Data("nested-sdk-resource".utf8).write(to: nestedResource.appendingPathComponent("payload.txt"))
+        let privacy = Data("<plist version=\"1.0\"><dict/></plist>".utf8)
+        try privacy.write(to: nestedResource.appendingPathComponent("PrivacyInfo.xcprivacy"))
         var options = InstallOptions()
         options.resolve = true
         let installer = Installer(directory: directory, cache: directory.appendingPathComponent(".cache"))
+        let podfile = directory.appendingPathComponent("Podfile")
+        let original = try String(contentsOf: podfile, encoding: .utf8)
+        let withSDK = original.replacingOccurrences(of: "use :common", with: """
+            use :common
+              binary 'Answer', path: 'Vendor', linker_flags: ['-ObjC'], system_frameworks: ['Foundation'],
+                     resources: ['Answer.xcframework/ios-arm64-simulator/AnswerRes.bundle']
+            """)
         _ = try installer.install(options)
-
+        let project = directory.appendingPathComponent("App.xcodeproj/project.pbxproj")
+        let digest = SHA256.hash(data: try Data(contentsOf: project))
         let derived = directory.appendingPathComponent("DerivedData")
-        let log = try shell.run("/usr/bin/xcrun", [
-            "xcodebuild", "build", "-project", "App.xcodeproj", "-scheme", "App",
-            "-destination", "generic/platform=iOS Simulator", "-derivedDataPath", derived.path, "ARCHS=arm64",
-        ], in: directory)
-        XCTAssertTrue(log.contains("** BUILD SUCCEEDED **"))
-        let stamps = FileManager.default.enumerator(atPath: derived.path)?.compactMap { $0 as? String }.filter { $0.hasSuffix("/stamp.txt") }
-        XCTAssertEqual(stamps?.count, 1, "The script phase ran")
-        let app = derived.appendingPathComponent("Build/Products/Debug-iphonesimulator/App.app/App")
-        XCTAssertTrue(FileManager.default.fileExists(atPath: app.path))
-        XCTAssertEqual(try Data(contentsOf: app.deletingLastPathComponent().appendingPathComponent("AnswerRes.bundle/payload.txt")),
-                       Data("nested-sdk-resource".utf8))
-        let symbols = try shell.run("/usr/bin/xcrun", ["nm", "-gU", app.path], in: nil)
-        XCTAssertTrue(symbols.contains("_answer"), "The binary SDK is linked")
-
-        let again = try installer.install(InstallOptions())
-        XCTAssertEqual(again.projects.flatMap(\.changes), [])
+        let app = derived.appendingPathComponent("Build/Products/Debug-iphonesimulator/App.app")
+        let bundle = app.appendingPathComponent("AnswerRes.bundle")
+        for sdk in [false, true, false] {
+            try (sdk ? withSDK : original).write(to: podfile, atomically: true, encoding: .utf8)
+            XCTAssertEqual(try installer.install(options).projects.flatMap(\.changes), [])
+            var args = ["xcodebuild", "build", "-project", "App.xcodeproj", "-scheme", "App",
+                        "-destination", "generic/platform=iOS Simulator", "-derivedDataPath", derived.path, "ARCHS=arm64"]
+            if sdk { args.append("SWIFT_ACTIVE_COMPILATION_CONDITIONS=HAS_ANSWER") }
+            let log = try shell.run("/usr/bin/xcrun", args, in: directory)
+            XCTAssertTrue(log.contains("** BUILD SUCCEEDED **"))
+            XCTAssertEqual(SHA256.hash(data: try Data(contentsOf: project)), digest)
+            let stamps = FileManager.default.enumerator(atPath: derived.path)?.compactMap { $0 as? String }.filter { $0.hasSuffix("/stamp.txt") }
+            XCTAssertEqual(stamps?.count, 1, "The script phase ran")
+            XCTAssertEqual(FileManager.default.fileExists(atPath: bundle.path), sdk)
+            if sdk {
+                XCTAssertEqual(try Data(contentsOf: bundle.appendingPathComponent("payload.txt")), Data("nested-sdk-resource".utf8))
+                XCTAssertEqual(try Data(contentsOf: bundle.appendingPathComponent("PrivacyInfo.xcprivacy")), privacy)
+            }
+            let symbols = try shell.run("/usr/bin/xcrun", ["nm", "-gU", app.appendingPathComponent("App").path], in: nil)
+            XCTAssertEqual(symbols.split(separator: "\n").filter { $0.hasSuffix(" _answer") }.count, sdk ? 1 : 0)
+        }
     }
 
     /// The app embeds Plugin, which links a dynamic binary; Xcode leaves the binary out of the app, SwiftPods adds it.
@@ -161,8 +185,8 @@ final class EndToEndTests: XCTestCase {
                 """,
             project: Fixtures.embeddingProject,
             files: [
-                "main.swift": "print(\"app\")\n",
-                "plugin.swift": "import Greeting\n\npublic func pluginValue() -> Int32 { greeting() }\n",
+                "main.swift": "import AppIntents\nprint(\"app\")\n",
+                "plugin.swift": "import AppIntents\nimport Greeting\n\npublic func pluginValue() -> Int32 { greeting() }\n",
                 "GreetingSource/greeting.c": "int greeting(void) { return 7; }\n",
                 "GreetingSource/Greeting.framework/Headers/Greeting.h": "int greeting(void);\n",
                 "GreetingSource/Greeting.framework/Modules/module.modulemap":
@@ -182,12 +206,21 @@ final class EndToEndTests: XCTestCase {
         ], in: source)
 
         _ = try Installer(directory: directory, cache: directory.appendingPathComponent(".cache")).install(InstallOptions())
-        let derived = directory.appendingPathComponent("DerivedData")
-        let log = try shell.run("/usr/bin/xcrun", [
+        // Keep the outputs outside the system temporary directory. Otherwise
+        // the script sandbox may allow undeclared writes to the app bundle.
+        let packageRoot = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+        let derived = packageRoot.appendingPathComponent(".build/embedding-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: derived) }
+        let arguments = [
             "xcodebuild", "build", "-project", "App.xcodeproj", "-scheme", "App",
             "-destination", "generic/platform=iOS Simulator", "-derivedDataPath", derived.path, "ARCHS=arm64",
-        ], in: directory)
-        XCTAssertTrue(log.contains("** BUILD SUCCEEDED **"))
+            "COPY_PHASE_STRIP=NO", "ALWAYS_SEARCH_USER_PATHS=NO",
+        ]
+        for _ in 0..<2 {
+            let log = try shell.run("/usr/bin/xcrun", arguments, in: directory)
+            XCTAssertTrue(log.contains("** BUILD SUCCEEDED **"))
+            XCTAssertFalse(log.contains("error:") || log.contains("warning:"), log)
+        }
         let frameworks = derived.appendingPathComponent("Build/Products/Debug-iphonesimulator/App.app/Frameworks")
         XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: frameworks.path).sorted(), ["Greeting.framework", "Plugin.framework"])
         XCTAssertFalse(FileManager.default.fileExists(atPath: frameworks.appendingPathComponent("Greeting.framework/Headers").path))

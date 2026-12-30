@@ -18,7 +18,7 @@ are disjoint, so no source can be copied more than twice through this exception.
 SwiftPods is a declarative dependency manifest for Xcode projects, built on
 Swift Package Manager. A `Podfile` describes which targets use which Swift
 packages, prebuilt binary SDKs, build settings and script phases. SwiftPods
-writes those declarations into the Xcode project and nothing else.
+generates the dependency graph and connects it to stable Xcode target products.
 
 - **No CocoaPods compatibility.** Pods, podspecs, spec repositories, the
   CocoaPods resolver, `Pods.xcodeproj`, `Podfile.lock` and install hooks are
@@ -28,7 +28,7 @@ writes those declarations into the Xcode project and nothing else.
   parses it as data and never executes it. Variables, methods, conditionals and
   `require` are rejected; `include` and `group` replace them.
 - **Xcode and SwiftPM decide.** Package versions are resolved by Xcode and
-  recorded in its `Package.resolved`. SwiftPods does not predict build settings.
+  recorded in its `Package.resolved`. SwiftPods reads concrete deployment settings when generating package platforms.
 - **Explicit over silent.** A declaration SwiftPods cannot honour is an error
   with its file, line and a fix, never a no-op.
 
@@ -100,8 +100,8 @@ its bugs, and rejected legitimate setups such as internal Git servers and
 `spm '<Git URL>', revision: '<full commit ID>', override: true` installs a local
 SwiftPM package in `SwiftPods/Overrides/<identity>`. The directory name gives
 Xcode the identity of the remote package it replaces throughout that project's
-graph. Declare `products:` to link directly from a target. An override without
-products contributes only the package reference. Xcode resolves the remaining
+graph. Declare `products:` to link from a target. An override without
+products contributes only a local dependency in the generated manifest. Xcode resolves the remaining
 graph and omits the local identity from `Package.resolved`.
 
 - The override requires an exact 40- or 64-character commit ID and a supported
@@ -122,6 +122,21 @@ graph and omits the local identity from `Package.resolved`.
   Deployment requires the matching lock and
   materialized tree, verifies the digest and leaves the override payload
   untouched. It still asks Xcode to validate the remaining frozen graph.
+
+## ADR-014: stable target products
+
+Keep two product edges per integrated native target, even when either is empty.
+Link one library and schedule the other through a build-only product reference.
+Generate a separate package for each native target. SwiftPM has a single
+deployment floor per platform in a manifest, so even targets in the same
+project cannot safely share one. Disambiguate packages and modules across
+the whole Podfile, including projects opened together in a workspace.
+Keep the binary package folder reference stable across the first and last SDK
+to retain the Xcode 26.2 dependency-group workaround. Prefer the compiler
+settings Xcode imparts to a linked consumer. Use Prepare's module bridge
+where Xcode omits them, notably static archives and build-only edges. This addresses
+the Clang visibility regression of the original aggregate package (2759654,
+reverted for Swift products in dfd07e6).
 
 ## Supported scenarios
 
@@ -152,7 +167,7 @@ targets for user code, per-configuration linking (Xcode cannot express it).
 Podfile ─► Manifest (parse, include, evaluate) ─► Plan ─► Apply
                                                    ▲        │
                     Xcode project (read) ──────────┘        ├─ SwiftPods/ (staged, swapped atomically)
-                    binary archives (fetch, verify, cache)  └─ project.pbxproj (one atomic write)
+                    binary archives (fetch, verify, cache)  └─ project.pbxproj (atomic write only for an integration change)
 ```
 
 | Module | Responsibility |
@@ -162,38 +177,99 @@ Podfile ─► Manifest (parse, include, evaluate) ─► Plan ─► Apply
 | `SwiftPodsKit` | Integration plan, binary packages, `Package.resolved` and `SwiftPods.lock` checks, Xcode invocations. |
 | `swiftpods` | Command line. |
 
-**Ownership without a receipt.** Every object SwiftPods adds to a project has
-an identifier derived from what it is (for example the canonical package URL,
-or the target's object identifier and the script phase name). An object is
-SwiftPods' own exactly when its identifier matches that derivation, so a fresh
-clone, a deleted cache, a renamed target or a hand-edited project never loses
-track of what SwiftPods manages, and objects users create in Xcode are never
-touched. Identifiers of releases that derived them from target names are still
-recognized and replaced on the next install.
+**Ownership without a receipt.** SwiftPods derives identifiers from package
+locations, paths, target object identifiers and phase names. Install recognizes
+older name-derived identifiers too. An existing container, its build file and
+the two runners can keep their IDs when still attached to the same target.
+New references use the target ID. Reinstalling from a fresh checkout needs no
+receipt or generated folder.
 
-**Products are direct target dependencies.** Each remote or local Swift package
-product is attached directly to its Xcode target. A generated wrapper package
-cannot provide the same result: Swift can see some transitive modules, but
-Objective-C and Objective-C++ compilation does not receive the underlying
-module maps or generated Swift headers. Direct products make module visibility
-an Xcode responsibility for every supported source language. Xcode omits those
-generated module maps from Clang's search path for native static-library
-targets, so their Prepare phase publishes a target-scoped external module map
-for linked products that actually generated one. App and framework targets with
-ordinary linked products keep Xcode's native path.
+**Migration.** The first install removes SwiftPods' former direct SDK links,
+build dependencies and package references. It preserves unrelated user objects
+and retains products and packages needed by user-owned references, for example
+a Copy Files phase. It reports retained packages. Independently added references
+to the same package still require explicit `--adopt`. A retained user requirement
+must be compatible with the Podfile for Xcode to resolve both.
 
-**Compile-only products are target dependencies.** `link: false` is represented
-by a `PBXTargetDependency` with a package `productRef`, outside both Frameworks
-and `packageProductDependencies`. The latter causes Xcode to include SDK objects
-in static archives even when no Frameworks entry exists. The application links
-the SDK normally; static plugins only compile against it. Product and dependency
-IDs are deterministic and recognized through both target relationship lists, so
-reinstalling, changing linkage, updating/removing products and deintegrating also
-remove obsolete dependency objects while preserving user-owned target dependencies.
+**Package layout.** Each integrated target has its own manifest at
+`SwiftPods/SwiftPodsDependencies/SwiftPodsDependencies-<suffix>/Package.swift`,
+even when it is the only target. Adding another target with a distinct name
+keeps the existing package path and Xcode references stable. The package name
+matches the folder name. The suffix comes from the linked module. Products of targets
+with the same name are qualified by project. The generator allocates module
+names across the entire Podfile and disambiguates names that sanitize to the
+same identifier, including across Xcode projects in a workspace.
 
-Xcode does not impart package compiler settings through these build dependencies.
-For targets using this mode, Prepare generates a target-scoped external module
-map and Clang response file. Xcode's current `DependencyStaticMetadataFileList`
+Each wrapper declares only its target's local and remote dependencies, overrides
+and products. Relative paths start at its own manifest. Each platform has a
+single minimum per SwiftPM package. Compute the wrapper minimum across that
+target's configurations using concrete target and project settings, with the
+Podfile platform as fallback. Read literal `#include` and `#include?` paths
+relative to the including xcconfig, following nested files in place. The last
+assignment wins. Skip cycles and previously generated SwiftPods settings.
+The shared binary package keeps the lowest deployment target for each platform.
+Conditional assignments, variable expansion and command-line overrides cannot
+be evaluated during offline installation.
+
+**Base configurations.** Keep an existing direct include of the generated
+target settings. Otherwise compose the user's xcconfig and the target settings
+with two relative includes under `Settings/<project>/BaseConfigurations/`.
+The generated path records the configuration ID and the original file ID, or
+the synchronized folder ID and relative path. A duplicated configuration or
+target can still reference the old path. Recover its original base from that
+path and generate a separate file for the new configuration. This also works
+after a fresh checkout. The user file stays intact.
+
+If Xcode no longer has the original reference, warn and continue without that
+base on install or deintegration. If only the file is absent, warn and keep
+the mandatory `#include`. Xcode then reports the missing file when building
+that configuration. Deintegration
+restores any remaining original reference. An unreadable file, an ambiguous
+location or a broken existing SwiftPods include produces a diagnostic before
+writing the project.
+
+If a missing required file could supply the deployment target, first recover
+the version from the generated manifest for the same target and platform.
+Otherwise use the remaining settings or the Podfile. Raise that provisional
+value to the minimum required by the target's direct local package products,
+including pinned overrides and compile-only products. Run `swift package
+dump-package` once per relevant local package with temporary scratch storage.
+This does not fetch remote dependencies. Warn if the local manifest cannot be
+read or a fresh install has no previous value for remote packages. A missing
+optional include or an explicit higher-priority setting skips recovery.
+The next install with the file present uses the actual setting again.
+
+**Resolution.** Catalogs and override exports keep their `SwiftPods.lock`
+contract. Xcode resolves the graph in each project's own workspace. An
+external `.xcworkspace` has separate pins. SwiftPods verifies declared remote
+pins even when the resolver succeeds without producing a file. Ordinary
+`install --resolve` keeps compatible pins. The `update` command refreshes
+unpinned catalogs and unlocks direct ranges and branches in the input to
+Xcode's resolver. Exact versions, revisions and unrelated pins remain in the
+input. Xcode may change transitive pins when required. An isolated checkout
+directory prevents stale `SourcePackages/workspace-state.json` from reusing
+the old selection. A failed resolution restores the original file.
+
+**Stable links.** `SwiftPods-<Target>` links the target's selected SDK products
+and binaries. `SwiftPodsCompileOnly-<Target>` is a `PBXTargetDependency` with
+a package `productRef`. It schedules only the `link: false` products. Putting
+that second library in `packageProductDependencies` would archive SDK objects
+in native static libraries even without a Frameworks entry. A nonempty container
+has a Swift source with a module-scoped marker type. An empty container uses
+a system library with an empty module map. This produces no object file.
+Xcode expects a missing `.o` for an ordinary target containing only headers.
+
+**Module visibility.** The 0.3.0 aggregate exposed some Swift imports while
+Objective-C and Objective-C++ lost transitive module maps and Swift-generated
+headers. Even the direct links in 0.3.2 needed a workaround for static libraries.
+For ordinary linked applications, extensions and frameworks, Xcode supplies
+the transitive compiler arguments. The generated xcconfig adds the current
+`$(OBJROOT)/GeneratedModuleMaps$(EFFECTIVE_PLATFORM_NAME)` to the header search
+path for direct Swift header imports. These targets avoid XCBuildData entirely.
+
+Only native static libraries with Swift package products and consumers of
+`link: false` use the bridge. Prepare publishes a target-scoped external
+module map and Clang response file. Xcode's current `DependencyStaticMetadataFileList`
 and `DependencyMetadataFileList` select the actual transitive module closure,
 including products whose names differ from their modules. Generated maps supply
 Swift Objective-C interfaces and default Clang maps; package target PIF records
@@ -204,17 +280,18 @@ and include roots used by that description are accepted from PIF, and generated
 maps must belong to its outputs. This excludes cached records from other checkout
 roots even when their module names and module-map contents match. Header/umbrella
 declarations in generated maps supply the remaining public include directories.
-Old maps outside the current closure are excluded and the
-outputs are rebuilt on every Prepare. Conflicting source-map candidates fail
+Old maps outside the current closure are excluded. Prepare compares the output
+bytes before writing to preserve incremental builds. Metadata is mapped per
+file without an aggregate byte limit. Xcode's internal build description and
+PIF formats remain a compatibility dependency for these targets.
+Conflicting source-map candidates fail
 explicitly rather than choosing a cached version. The host helper is generated
 Swift source compiled by the selected Xcode in the target's temporary directory;
 only its declared map and response outputs go into DerivedSources. Script
-sandboxing remains enabled. Empty binary containers for compile-only static
-targets remain build dependencies, avoiding empty archive-member warnings.
-Compile-only targets enable recursive script inputs so the declared module-map
-and XCBuildData directories also grant read access to their contents.
+sandboxing remains enabled. Recursive script inputs allow read access to
+the declared module-map and XCBuildData directories.
 
-Compile-only framework and Swift module searches use the shared package products
+Framework and Swift module searches use the shared package products
 at `$(BUILD_DIR)/$(CONFIGURATION)$(EFFECTIVE_PLATFORM_NAME)` and its
 `PackageFrameworks` directory. Static plugins may override
 `CONFIGURATION_BUILD_DIR`, so their `BUILT_PRODUCTS_DIR` is insufficient during
@@ -226,22 +303,69 @@ archive-local cache exists. Prepare declares the shared PIF cache separately for
 script sandboxing; its path follows `OBJROOT`, including custom intermediates
 locations, rather than assuming the default DerivedData directory.
 
-The project also references `SwiftPods/SwiftPodsDependencies` by a file
-reference and each target links its stable binary-container product
-`SwiftPods-<Target>`. Each target has a generated settings file and the phases
-`[SwiftPods] Prepare` and `[SwiftPods] Finish`. Changing Swift package
-declarations updates the project's package references and product links;
-binary contents, scripts and settings change under `SwiftPods/`. The scripts
-run script phases, copy binary resource bundles and check `Podfile.sha256` so
-that a build after an uninstalled Podfile change stops. A file reference rather
-than an `XCLocalSwiftPackageReference` also avoids a crash in Xcode 26.2 when the
-generated package graph shrinks during resolution. A target that embeds a framework target
-of the Podfile, such as Unity's app, gets the Finish phase too, whether the
-Podfile declares it or not; it embeds the dynamic frameworks Xcode leaves out,
-which a build-time script finds without knowing the packages in advance.
+**Xcode package discovery.** Both generated directories have stable
+`PBXFileReference` entries. Xcode 26.2 could crash on a shrinking graph with
+`XCLocalSwiftPackageReference` (0154421), or when a transitive binary package
+had no explicit folder reference (beaf63a). `SwiftPodsBinaries` remains a valid
+empty package after the last binary goes away. Its artifacts and the dependency
+on it disappear from the generated graph.
+
+**Build phases.** `[SwiftPods] Prepare` checks `Podfile.sha256` before compiling.
+The two runners execute declared scripts and `[SwiftPods] Finish` copies selected
+binary resources. Xcode embeds dynamic package products in the application.
+An app embedding an integrated framework target also gets Finish, even if the
+Podfile omits the app. It walks the linked frameworks and copies any missing
+dynamic dependencies from the build products. Finish declares its embedding
+record, the executable, the embedded products and the dynamic XCFrameworks
+supplied by the embedded targets. The latter exclude frameworks already
+supplied by the host. A recursive input containing an output causes a build
+cycle, so in this case Finish enumerates the bundles individually. It stages
+and signs bundles in the target temporary directory, then moves each complete
+bundle into its declared output. This keeps rsync and codesign temporary files
+inside the script sandbox. Dependencies visible only at runtime or in an
+opaque remote package may require a separate native embedding rule in Xcode.
 Application settings include the platform's bundle-relative Frameworks runtime
 search path, so removing a CocoaPods base configuration cannot leave embedded
 dynamic frameworks reachable only through a build-machine path.
+
+### Generated package example
+
+For a target `Game` using DequeModule, a local Networking library and the
+binary Ads, the following excerpt shows both stable products. The installer
+also writes their sources and the empty system library's `module.modulemap`.
+
+```swift
+// swift-tools-version: 5.9
+import PackageDescription
+
+let package = Package(
+    name: "SwiftPodsDependencies-Game",
+    platforms: [.iOS("15.4")],
+    products: [
+        .library(name: "SwiftPods-Game", targets: ["SwiftPods_Game"]),
+        .library(name: "SwiftPodsCompileOnly-Game", targets: ["SwiftPodsCompileOnly_Game"]),
+    ],
+    dependencies: [
+        .package(url: "https://github.com/apple/swift-collections.git", exact: "1.2.0"),
+        .package(path: "../../../Modules/Networking"),
+        .package(path: "../../SwiftPodsBinaries"),
+    ],
+    targets: [
+        .target(
+            name: "SwiftPods_Game",
+            dependencies: [
+                .product(name: "DequeModule", package: "swift-collections"),
+                .product(name: "Networking", package: "networking"),
+                .product(name: "Ads", package: "SwiftPodsBinaries"),
+            ],
+            path: "Sources/SwiftPods_Game"
+        ),
+        .systemLibrary(name: "SwiftPodsCompileOnly_Game", path: "Sources/SwiftPodsCompileOnly_Game"),
+    ]
+)
+```
+
+### Installation and rollback
 
 **Binary packaging.** SDK archives are used as published, except that
 SwiftPods normalizes, in its own copy, the iOS framework slices Xcode would embed

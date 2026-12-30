@@ -1,13 +1,12 @@
 # SwiftPods
 
-SwiftPods gives Xcode projects a declarative dependency manifest. A `Podfile`
-says which targets use which Swift packages, prebuilt binary SDKs, build
-settings and script phases; `swiftpods install` adds Swift package products
-directly to their Xcode targets and generates a local package for binary SDKs.
-Xcode and Swift Package Manager resolve and build everything.
+Declare Swift packages, prebuilt SDKs, build settings and scripts for each Xcode
+target in one `Podfile`. SwiftPods generates a local package per target.
+Once the targets are connected, changing dependencies leaves `project.pbxproj`
+untouched. Xcode and Swift Package Manager resolve and build the packages.
 
-The `Podfile` keeps the Podfile syntax you know, but it is read as data: there is
-no Ruby, no CocoaPods and no `Pods` project.
+SwiftPods reads the familiar Podfile syntax as data. The CLI runs without
+Ruby or CocoaPods.
 
 [Website](https://swiftpods.org) · [Podfile reference](docs/Podfile.md) ·
 [Design](docs/Design.md) · [Installation and releases](docs/Release.md)
@@ -19,41 +18,44 @@ brew tap swiftpods-org/swiftpods https://github.com/swiftpods-org/swiftpods.git
 brew install swiftpods-org/swiftpods/swiftpods
 ```
 
-Or [build from source](docs/Development.md).
+For CI, [pin a release](https://swiftpods.org/downloads/#ci).
+You can also [build from source](docs/Development.md).
 
 ## Getting started
 
-Create a `Podfile` next to your Xcode project:
+Create a `Podfile` next to your Xcode project. Replace `MyApp` with the name
+of an existing target.
 
 ```ruby
 platform :ios, '15.0'
 
 target 'MyApp' do
   spm 'https://github.com/Alamofire/Alamofire.git', '~> 5.9'
-  spm 'Networking', path: 'Modules/Networking'
-  binary 'AdsSDK', url: 'https://example.com/AdsSDK-2.1.0.zip',
-                   sha256: '3f1c…', linker_flags: ['-ObjC']
-
-  target 'MyAppTests' do
-    spm 'https://github.com/pointfreeco/swift-snapshot-testing.git', exact: '1.18.0',
-        products: ['SnapshotTesting']
-  end
 end
 ```
 
-Then:
+Install the package, then open the project in Xcode and build.
 
 ```sh
 swiftpods install --resolve
 ```
 
-The first install adds direct Swift package products, one generated binary
-container product, a settings file and two Run Script phases to each target.
-Binary SDKs, settings and scripts live in the generated `SwiftPods/` directory:
-add it to `.gitignore`, and commit the `Podfile`, project changes and, for pinned
-transitive versions, `Package.resolved`. As with `pod install`, run
-`swiftpods install` after the `Podfile` changes; until then the build stops and
-says so.
+**First install or upgrade from an earlier integration** — review and commit
+the one-time Xcode project diff with the `Podfile` and `Package.resolved`.
+SwiftPods replaces its old direct links with two products per target, one for
+linking and one for compile-only dependencies. It combines your existing
+xcconfig with generated settings and adds Prepare and Finish build phases.
+Keep the generated `SwiftPods/` directory in `.gitignore`.
+
+**Later edits** — run `swiftpods install --resolve` to keep compatible pins.
+Use `swiftpods update` to refresh unpinned catalogs and ask Xcode for newer
+versions within declared ranges and branches. Exact versions and revisions
+stay fixed. Review the lockfile changes before committing. Adding targets or
+changing project configurations can still change the Xcode project.
+
+See the [generated package example](docs/Design.md#generated-package-example)
+and the guides to [binary SDKs](docs/Podfile.md#binary-sdks) and
+[sharing an SDK with static plugins](docs/Podfile.md#compile-an-sdk-into-the-application-use-it-from-static-plugins).
 
 ## Sharing declarations
 
@@ -94,31 +96,31 @@ See the [Podfile reference](docs/Podfile.md) for target inheritance,
 ```sh
 swiftpods check                 # read the Podfile and show what each target gets
 swiftpods search Datadog        # find a package in the catalog
-swiftpods install               # write it into the Xcode projects
+swiftpods install               # generate dependencies and integrate targets
+swiftpods update                # refresh catalogs, declared ranges and branches
 swiftpods install --deployment  # CI: verify the frozen dependency graph
 swiftpods install --project ../Build/App.xcodeproj  # the project of targets that name none
 swiftpods deintegrate           # remove everything SwiftPods added
 swiftpods deintegrate --cocoapods  # also remove a CocoaPods or SwiftPods 0.1 integration
 ```
 
-When a declaration is resolved through a catalog, `swiftpods install` writes
-`SwiftPods.lock` with the catalog's complete Git commit ID and the SHA-256 of
-the raw entry. Later installs and `swiftpods check` reuse that commit;
-`--update-sources` is the explicit operation that resolves newer catalog metadata
-without using the current lock. `check --update-sources` leaves the lock unchanged,
-while `install --update-sources` updates it. Version-controlling
-`SwiftPods.lock` together with `Package.resolved` is optional; do it when clean
-checkouts must reproduce the same metadata. Without it, every clean checkout
-resolves the catalog again and can select different dependency metadata.
-`--deployment` verifies `Package.resolved` and, when catalog entries or
-[package overrides](docs/Podfile.md#pin-a-transitive-package-to-a-commit) are used,
-`SwiftPods.lock`. It asks Xcode to validate the complete package graph using
-only `Package.resolved`, with automatic resolution and package updates disabled.
-For overrides, run `swiftpods install` first to materialize the locked tree.
-A Podfile with only ordinary explicit `git`, `path` and binary `url`
-declarations needs only `Package.resolved`.
+## Reproducible builds
 
-`install` rewrites each generated package, settings and scripts folder as a whole,
+- Commit Xcode's `Package.resolved` for remote dependencies. Commit
+  `SwiftPods.lock` too when using catalogs or
+  [package overrides](docs/Podfile.md#pin-a-transitive-package-to-a-commit).
+  It records catalog commits and entry checksums, and the contents of each
+  override by digest.
+- Generate any required xcconfig files before installation so SwiftPods can
+  read each target's deployment version, including nested includes.
+- Run `swiftpods install --deployment` in CI to validate the frozen graph.
+  For overrides, restore the locked trees under `SwiftPods/Overrides/` first.
+  An ordinary `swiftpods install` can recreate them. Check for lockfile changes
+  before running deployment validation.
+- To refresh only catalog metadata, preview with `swiftpods check --update-sources`
+  and apply with `swiftpods install --update-sources`.
+
+`install` replaces changed package, settings and scripts folders as a whole,
 so files written into one, such as build products, are removed.
 `deintegrate` removes only SwiftPods' generated packages, settings, scripts and
 ownership marker. Unknown files or directories inside `SwiftPods/` are preserved.

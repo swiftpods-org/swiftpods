@@ -104,6 +104,46 @@ end
 
 ### Swift packages
 
+The Podfile controls requirements and selected products. Each native target
+has its own generated package and deployment floor. SwiftPods reads literal
+deployment versions from Xcode target and project settings, including the
+base xcconfig and its nested `#include` and `#include?` files, and falls back
+to the Podfile platform. Relative paths start at the including file. A later
+assignment overrides one from an earlier include. With different values
+across configurations the wrapper uses the lowest value for that target.
+SwiftPods does not evaluate arbitrary build-setting expressions at install time.
+
+The first `swiftpods install` migrates SwiftPods' direct product links.
+Review and commit this one-time project diff. Later dependency edits regenerate
+files under `SwiftPods/`. Changes to integrated targets, project paths or
+configuration structure may require a new project diff. Each package lives in
+its own subdirectory of `SwiftPods/SwiftPodsDependencies/` from the first install.
+
+SwiftPods retains an existing include of its settings. Otherwise it generates a
+configuration that includes the user's base xcconfig and the target settings.
+Duplicates of a configuration or target inherit the original base. If you remove
+that reference from the project, `install` and `deintegrate` warn and continue
+without it. To restore it, select the base in Xcode and run `install` again.
+If the reference remains but the file is missing on disk, `install` warns and
+keeps the required `#include`, including with `--deployment`. Xcode fails the
+build for that configuration until you restore the file. `deintegrate` restores
+the reference even if the file is still missing. Keep `$(inherited)` when
+overriding compiler flags or search paths in a target.
+
+Generate xcconfigs before `install` on CI. If a required file is temporarily
+missing, SwiftPods reuses the target's previous deployment version when
+available and checks the minimum versions of its local SDKs. You can rebuild
+after restoring the file if the generated version still fits the target and
+its SDKs. On a fresh checkout with remote packages, only the missing file may
+specify the necessary version. In that case restore it and rerun `install`.
+
+`install --resolve` asks Xcode to resolve the graph while keeping compatible
+pins. `swiftpods update` also refreshes unpinned catalogs and lets Xcode choose
+new versions for declared ranges and branches. Exact versions and revisions
+remain fixed. Xcode still enforces the full dependency graph. This operation
+may need network access and a fresh checkout of the graph. Use
+`install --deployment` to validate a frozen installation.
+
 ```ruby
 spm 'Firebase', git: 'https://github.com/firebase/firebase-ios-sdk.git',
                 exact: '13.0.1', products: %w[FirebaseCore]
@@ -175,8 +215,8 @@ end
 ```
 
 Xcode uses the local SwiftTreeSitter for Neon and omits it from
-`Package.resolved`. Add `products: ['SwiftTreeSitter']` when you want a direct
-product link on the target. An override requires a Git URL and a full commit
+`Package.resolved`. Add `products: ['SwiftTreeSitter']` when you want the target to
+link the product. An override requires a Git URL and a full commit
 ID. Each package identity can have one source and revision.
 
 `submodules: true` includes direct submodules from their exact Git commits.
@@ -210,22 +250,23 @@ end
 The application must declare every SDK product it needs to link. Other static
 plugins sharing it also use `link: false`. The plugin can import Swift modules,
 Clang modules, generated Swift Objective-C interfaces, and public headers from
-the product's transitive dependencies. Keep `$(inherited)` when overriding
-compiler flags, header paths or framework paths in the Xcode target. Objective-C++
+the product's transitive dependencies. Objective-C++
 code using `@import` also needs Clang C++ modules enabled, for example
 `OTHER_CPLUSPLUSFLAGS = $(inherited) -fmodules -fcxx-modules`.
 
-SwiftPods uses a `PBXTargetDependency` with `productRef` for this mode. Merely
+Every target has a stable `SwiftPodsCompileOnly-<Target>` product referenced by
+a `PBXTargetDependency` with `productRef`. Merely
 omitting a Frameworks entry is insufficient: a product left in
 `packageProductDependencies` is still archived by Xcode into a native static
-library. The Prepare phase publishes the current dependency modules and public
-header paths for Swift, Objective-C and Objective-C++, including transitive
-modules whose names differ from the package product. It uses Xcode's generated
-dependency metadata lists and package target records; missing or incompatible
-metadata fails the build with a diagnostic. The generated host helper uses the
-selected Xcode toolchain and runs with script sandboxing enabled.
+library. For static libraries and targets using `link: false`, Prepare
+publishes the module maps and header paths for Swift, C++, Objective-C and
+Objective-C++, including transitive modules whose names differ from the
+package product. The helper uses the selected Xcode toolchain, runs with
+script sandboxing enabled and diagnoses incompatible build metadata.
+Ordinary linked applications and frameworks use Xcode's compiler arguments
+plus the generated Swift header search path.
 
-The default, `link: true`, retains normal Xcode product linkage. When the same
+The default, `link: true`, links through `SwiftPods-<Target>`. When the same
 product is declared more than once in a target (including through groups or
 inheritance), a linked declaration wins. A child declaration with `link: false`
 cannot undo an inherited linked declaration; use `inherit! :none` and declare

@@ -37,6 +37,7 @@ class PackageStorageTests(unittest.TestCase):
         self.version = "0.2.0"
         self.build_error = None
         self.smoke_error = False
+        self.archive_error = False
         self.build_count = 0
         self.original_run = package.run_checked
         self.enterContext(patch.object(package, "ROOT", self.root))
@@ -86,13 +87,16 @@ class PackageStorageTests(unittest.TestCase):
             f"if arguments == ['version', '--json']:\n    print(json.dumps({{'version': {self.version!r}}}))\n"
             f"elif {self.smoke_error!r}:\n    raise SystemExit(65)\n"
             "elif arguments == ['help']:\n    print('Usage: swiftpods <command> [options]')\n"
-            "elif len(arguments) == 8 and arguments[:3] == "
-            "['--swiftpods-internal-archive-worker-v1', '1', 'inspect']:\n"
-            "    print(json.dumps({'protocolVersion': 1, 'nonce': arguments[7], "
-            "'inspection': {'format': 'tar', 'bytes': len(b'worker-smoke')}}))\n"
-            "elif len(arguments) == 4 and arguments[:2] == "
-            "['--swiftpods-internal-archive-parent-probe-v1', '1']:\n"
-            "    print(json.dumps({'protocolVersion': 1, 'bytes': len(b'worker-smoke')}))\n"
+            "elif arguments[:2] == ['install', '--project-directory']:\n"
+            "    import pathlib, tarfile\n"
+            "    root = pathlib.Path(arguments[2])\n"
+            "    assert root == pathlib.Path(os.environ['CFFIXED_USER_HOME'])\n"
+            "    assert root == pathlib.Path.cwd() and (root / 'App.xcodeproj/project.pbxproj').is_file()\n"
+            "    with tarfile.open(root / 'Kit.tar.gz') as archive:\n"
+            "        data = archive.extractfile('Kit.xcframework/Info.plist').read()\n"
+            "    info = root / 'SwiftPods/SwiftPodsBinaries/Artifacts/Kit/Kit.xcframework/Info.plist'\n"
+            "    info.parent.mkdir(parents=True)\n"
+            f"    info.write_bytes(b'wrong' if {self.archive_error!r} else data)\n"
             "elif arguments[:3] == ['check', '--offline', '--json']:\n"
             "    project = arguments[arguments.index('--project-directory') + 1]\n"
             "    print(json.dumps({'file': os.path.join(project, 'Podfile'), "
@@ -120,6 +124,12 @@ class PackageStorageTests(unittest.TestCase):
         output = self.run_package()
         self.assertIn("Package verified", output)
         self.assertEqual(self.build_count, 1)
+        self.assert_clean()
+
+    def test_corrupt_archive_output_fails_even_when_install_succeeds(self):
+        self.archive_error = True
+        with self.assertRaisesRegex(RuntimeError, "binary archive installation"):
+            self.run_package()
         self.assert_clean()
 
     def test_explicit_export_keeps_only_the_requested_package(self):

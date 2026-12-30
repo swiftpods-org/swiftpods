@@ -66,12 +66,10 @@ enum PackageModuleBridge {
         // roots. Xcode records the current description before running tasks, even when reusing a cached
         // description. Its compiler arguments and response-file attachments identify the live paths.
         let buildData = URL(fileURLWithPath: arguments[5], isDirectory: true)
-        var remainingBytes = 128 * 1_024 * 1_024
+        // A live manifest can exceed 128 MiB on its own. Map files individually
+        // instead of charging every stale cache record against one shared budget.
         func read(_ file: URL) throws -> Data {
-            let size = try file.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
-            guard size <= remainingBytes else { throw NSError(domain: "SwiftPods package build metadata is too large", code: 1) }
-            remainingBytes -= size
-            return try Data(contentsOf: file)
+            try Data(contentsOf: file, options: .mappedIfSafe)
         }
         let history = String(decoding: try read(buildData.appendingPathComponent("prior-build-descriptions.txt")), as: UTF8.self)
         guard let signature = history.split(separator: "\n").last,
@@ -99,8 +97,9 @@ enum PackageModuleBridge {
         guard attachments.count <= 20_000 else { throw NSError(domain: "SwiftPods package build has too many attachments", code: 1) }
         for attachment in attachments {
             let data = try read(attachment)
-            // Other attachments contain generated sources, file lists and binary data, not flags.
-            guard let text = String(data: data, encoding: .utf8),
+            // Do not decode large generated sources, file lists or binary attachments.
+            guard let first = data.first, first == 45 || first == 39 || first == 34,
+                let text = String(data: data, encoding: .utf8),
                 text.first == "-" || text.hasPrefix("'-") || text.hasPrefix("\"-") else { continue }
             collect(try words(text))
         }
@@ -185,10 +184,16 @@ enum PackageModuleBridge {
             }
         }
         try FileManager.default.createDirectory(at: output, withIntermediateDirectories: true)
-        try (external.joined(separator: "\n") + "\n").write(
-            to: output.appendingPathComponent("module.modulemap"), atomically: false, encoding: .utf8)
+        // Changing the mtime alone can invalidate Swift's implicit module cache.
+        func publish(_ text: String, as name: String) throws {
+            let file = output.appendingPathComponent(name)
+            let data = Data(text.utf8)
+            guard (try? Data(contentsOf: file)) != data else { return }
+            try data.write(to: file, options: .atomic)
+        }
+        try publish(external.joined(separator: "\n") + "\n", as: "module.modulemap")
         let flags = try includes.sorted().map { "-I" + (try quoted($0)) }.joined(separator: "\n") + "\n"
-        try flags.write(to: output.appendingPathComponent("clang.rsp"), atomically: false, encoding: .utf8)
+        try publish(flags, as: "clang.rsp")
     } catch {
         FileHandle.standardError.write(Data("error: SwiftPods cannot prepare package modules: \(error)\n".utf8))
         exit(1)

@@ -155,12 +155,18 @@ final class StaticPackageIntegrationTests: XCTestCase {
     private func assertBuildDependencies(_ directory: URL, linked: Bool, product: String = "SharedSDK", file: StaticString = #filePath, line: UInt = #line) throws {
         let project = try XcodeProject(path: directory.appendingPathComponent("App.xcodeproj"))
         for target in project.nativeTargets where target.name != "App" {
+            let path = "SwiftPods/SwiftPodsDependencies/SwiftPodsDependencies-\(target.name)/Package.swift"
+            let manifest = try String(contentsOf: directory.appendingPathComponent(path), encoding: .utf8)
             let object = project[target.id]!
             let linkedNames = object.strings("packageProductDependencies").compactMap { project[$0]?.string("productName") }
-            XCTAssertEqual(linkedNames.contains(product), linked, file: file, line: line)
+            XCTAssertEqual(linkedNames, ["SwiftPods-\(target.name)"], file: file, line: line)
             let builtNames = object.strings("dependencies").compactMap { project[$0]?.string("productRef") }
                 .compactMap { project[$0]?.string("productName") }
-            XCTAssertEqual(builtNames.filter { $0 == product }.count, linked ? 0 : 1, file: file, line: line)
+            XCTAssertEqual(builtNames, ["SwiftPodsCompileOnly-\(target.name)"], file: file, line: line)
+            let module = (linked ? "SwiftPods_" : "SwiftPodsCompileOnly_") + target.name
+            let body = try XCTUnwrap(manifest.components(separatedBy: "name: \"\(module)\",\n").dropFirst().first?
+                .components(separatedBy: "path: ").first, file: file, line: line)
+            XCTAssertTrue(body.contains(".product(name: \"\(product)\","), body, file: file, line: line)
         }
         // Every reference generated for a compile-only product has an owner and participates in cleanup.
         let owned = try ProjectIntegration.ownedIdentifiers(project)
@@ -176,32 +182,29 @@ final class StaticPackageIntegrationTests: XCTestCase {
         let file = directory.appendingPathComponent("App.xcodeproj/project.pbxproj")
         let original = try Data(contentsOf: file)
         let installer = Installer(directory: directory, cache: directory.appendingPathComponent(".cache"))
+        // A 0.3.11 direct product in packageProductDependencies, and a 0.3.18 productRef dependency.
+        var legacy = try XcodeProject(path: directory.appendingPathComponent("App.xcodeproj"))
+        let key = "package:local:Modules/SharedSDK"
+        let sdk = legacy.put(key, ["isa": "PBXFileReference", "lastKnownFileType": "wrapper", "path": "Modules/SharedSDK", "sourceTree": "SOURCE_ROOT"])
+        legacy.append(sdk, to: "children", of: legacy.project.string("mainGroup")!)
+        for target in legacy.nativeTargets where target.name != "App" {
+            let product = legacy.put(ProjectIntegration.productKey(targetID: target.id, package: key, product: "SharedSDK"),
+                ["isa": "XCSwiftPackageProductDependency", "productName": "SharedSDK"])
+            if target.name == "Plugin" {
+                legacy.append(product, to: "packageProductDependencies", of: target.id)
+            } else {
+                let dependency = legacy.put(ProjectIntegration.dependencyKey(product: product), ["isa": "PBXTargetDependency", "productRef": .string(product)])
+                legacy.append(dependency, to: "dependencies", of: target.id)
+            }
+        }
+        try legacy.save()
+        _ = try installer.install(InstallOptions())
+        let snapshot = try Data(contentsOf: file)
+        XCTAssertFalse(String(decoding: snapshot, as: UTF8.self).contains("SharedSDK"))
         for link in [true, false, true, false] {
             try podfile(link: link).write(to: directory.appendingPathComponent("Podfile"), atomically: true, encoding: .utf8)
-            _ = try installer.install(InstallOptions())
-            try assertBuildDependencies(directory, linked: link)
-            var snapshot = try Data(contentsOf: file)
-            if !link {
-                let expected = try XcodeProject(path: directory.appendingPathComponent("App.xcodeproj")).objects
-                // SwiftPods 0.3.11's link:false left this product in packageProductDependencies without
-                // a Frameworks build file. Upgrade that exact relationship in place.
-                var legacy = try XcodeProject(path: directory.appendingPathComponent("App.xcodeproj"))
-                for target in legacy.nativeTargets where target.name != "App" {
-                    let dependency = try XCTUnwrap(legacy[target.id]!.strings("dependencies").first {
-                        guard let product = legacy[$0]?.string("productRef") else { return false }
-                        return legacy[product]?.string("productName") == "SharedSDK"
-                    })
-                    let product = try XCTUnwrap(legacy[dependency]?.string("productRef"))
-                    legacy.remove(dependency)
-                    legacy.append(product, to: "packageProductDependencies", of: target.id)
-                }
-                _ = try legacy.save()
-                _ = try installer.install(InstallOptions())
-                try assertBuildDependencies(directory, linked: false)
-                XCTAssertEqual(try XcodeProject(path: directory.appendingPathComponent("App.xcodeproj")).objects, expected)
-                snapshot = try Data(contentsOf: file)
-            }
             XCTAssertEqual(try installer.install(InstallOptions()).projects.flatMap(\.changes), [])
+            try assertBuildDependencies(directory, linked: link)
             XCTAssertEqual(try Data(contentsOf: file), snapshot)
         }
         try podfile(product: "RenamedSDK").write(to: directory.appendingPathComponent("Podfile"), atomically: true, encoding: .utf8)
@@ -211,12 +214,62 @@ final class StaticPackageIntegrationTests: XCTestCase {
         try "target 'App' do\nend\ntarget 'Plugin' do\nend\ntarget 'PluginTwo' do\nend\n"
             .write(to: directory.appendingPathComponent("Podfile"), atomically: true, encoding: .utf8)
         _ = try installer.install(InstallOptions())
+        XCTAssertEqual(try Data(contentsOf: file), snapshot)
         let removed = try XcodeProject(path: directory.appendingPathComponent("App.xcodeproj"))
         XCTAssertFalse(removed.objects.values.contains { $0.string("productName") == "RenamedSDK" })
         XCTAssertFalse(removed.objects.values.contains { $0.string("path") == "Modules/SharedSDK" })
         _ = try installer.deintegrate()
         XCTAssertEqual(try Data(contentsOf: file), original)
         XCTAssertFalse(FileManager.default.fileExists(atPath: directory.appendingPathComponent("SwiftPods").path))
+    }
+
+    func testLinkedApplicationImportsTransitiveSwiftAndClangModulesFromAllLanguages() throws {
+        guard ProcessInfo.processInfo.environment["SWIFTPODS_E2E"] == "1" else { throw XCTSkip("Set SWIFTPODS_E2E=1 to build with Xcode") }
+        var files = packageFiles
+        files["plugin.cpp"] = """
+            #include "SDKC.h"
+            #include <SDKBase/SDKBase.h>
+            extern "C" int cpp_value() { return sdk_value() + sdk_base(); }
+            """
+        files["main.swift"] = """
+            import AppIntents
+            import SDKBridge
+            import SDKInternal
+            import SDKC
+            @_silgen_name("plugin_two") func two() -> Int32
+            @_silgen_name("plugin_three") func three() -> Int32
+            @_silgen_name("cpp_value") func cpp() -> Int32
+            print(two() + three() + cpp() + SharedBridge.value() + InternalBridge.value() + sdk_value())
+            """
+        let directory = try Fixtures.directory(podfile: """
+            platform :ios, '15.0'
+            target 'App' do
+              settings 'GENERATE_INFOPLIST_FILE' => 'YES', 'PRODUCT_BUNDLE_IDENTIFIER' => 'org.swiftpods.linked',
+                       'CODE_SIGNING_ALLOWED' => 'NO', 'SWIFT_VERSION' => '5.0', 'ALWAYS_SEARCH_USER_PATHS' => 'NO',
+                       'CLANG_ENABLE_MODULES' => 'YES', 'ENABLE_USER_SCRIPT_SANDBOXING' => 'YES',
+                       'GCC_TREAT_WARNINGS_AS_ERRORS' => 'YES', 'SWIFT_TREAT_WARNINGS_AS_ERRORS' => 'YES',
+                       'OTHER_CPLUSPLUSFLAGS' => '$(inherited) -fmodules -fcxx-modules'
+              spm 'SharedSDK', path: 'Modules/SharedSDK'
+            end
+            """, files: files)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        var project = try XcodeProject(path: directory.appendingPathComponent("App.xcodeproj"))
+        let app = try XCTUnwrap(project.nativeTargets.first { $0.name == "App" })
+        let sources = try XCTUnwrap(project[app.id]?.strings("buildPhases").first { project[$0]?.isa == "PBXSourcesBuildPhase" })
+        for (source, type) in [("plugin.m", "sourcecode.c.objc"), ("plugin.mm", "sourcecode.cpp.objcpp"), ("plugin.cpp", "sourcecode.cpp.cpp")] {
+            let ref = project.put("fixture:source:" + source, ["isa": "PBXFileReference", "path": .string(source),
+                "lastKnownFileType": .string(type), "sourceTree": "SOURCE_ROOT"])
+            project.append(ref, to: "children", of: project.project.string("mainGroup")!)
+            let file = project.put("fixture:file:" + source, ["isa": "PBXBuildFile", "fileRef": .string(ref)])
+            project.append(file, to: "files", of: sources)
+        }
+        try project.save()
+        _ = try Installer(directory: directory).install(.init())
+        let log = try ProcessRunner().run("/usr/bin/xcrun", ["xcodebuild", "build", "-project", "App.xcodeproj", "-scheme", "App",
+            "-configuration", "Debug", "-destination", "generic/platform=iOS Simulator",
+            "-derivedDataPath", directory.appendingPathComponent("DerivedData").path, "ARCHS=arm64"], in: directory)
+        XCTAssertTrue(log.contains("** BUILD SUCCEEDED **"))
+        XCTAssertFalse(log.contains("warning:"), log)
     }
 
     func testXcodeBuildsTwoStaticPluginsWithoutArchivingTheirSharedSDK() throws {
@@ -377,23 +430,6 @@ final class StaticPackageIntegrationTests: XCTestCase {
             .write(to: consumer, atomically: true, encoding: .utf8)
     }
 
-    private func embedDynamicSDK(in directory: URL) throws -> Set<String> {
-        // A regular Copy Files phase embeds the dynamic product. All compiler search paths
-        // still come exclusively from SwiftPods, with no Podfile path overrides.
-        var project = try XcodeProject(path: directory.appendingPathComponent("App.xcodeproj"))
-        let app = try XCTUnwrap(project.nativeTargets.first { $0.name == "App" })
-        let product = try XCTUnwrap(project[app.id]!.strings("packageProductDependencies").first {
-            project[$0]?.string("productName") == "SDKDynamic"
-        })
-        let file = project.put("fixture:embed-dynamic-framework", ["isa": "PBXBuildFile", "productRef": .string(product),
-            "settings": ["ATTRIBUTES": ["RemoveHeadersOnCopy"]]])
-        let phase = project.put("fixture:embed-dynamic-frameworks", ["isa": "PBXCopyFilesBuildPhase", "buildActionMask": "2147483647",
-            "dstPath": "", "dstSubfolderSpec": "10", "files": .array([.string(file)]), "name": "Embed SDKDynamic", "runOnlyForDeploymentPostprocessing": "0"])
-        project.append(phase, to: "buildPhases", of: app.id)
-        _ = try project.save()
-        return [file, phase]
-    }
-
     func testXcodeArchivesWithCustomPluginProductsAndSpacedPaths() throws {
         guard ProcessInfo.processInfo.environment["SWIFTPODS_E2E"] == "1" else { throw XCTSkip("Set SWIFTPODS_E2E=1 to build with Xcode") }
         let packageRoot = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
@@ -407,8 +443,7 @@ final class StaticPackageIntegrationTests: XCTestCase {
         try addFrameworkSDKs(to: directory)
         let installer = Installer(directory: directory, cache: directory.appendingPathComponent(".cache"))
         _ = try installer.install(InstallOptions())
-        let embeddedFramework = try embedDynamicSDK(in: directory)
-        _ = try installer.install(InstallOptions())
+        // The application must receive SDKDynamic without a hand-authored product or Copy Files entry.
         XCTAssertEqual(try installer.install(InstallOptions()).projects.flatMap(\.changes), [])
         try assertBuildDependencies(directory, linked: false)
         try assertBuildDependencies(directory, linked: false, product: "SDKDynamic")
@@ -496,9 +531,6 @@ final class StaticPackageIntegrationTests: XCTestCase {
         try build("archive", "Release", "iOS")
         try build("build", "Release", "iOS Simulator")
         // Remove integration and rebuild/archive without cleaning any build or module caches.
-        var project = try XcodeProject(path: directory.appendingPathComponent("App.xcodeproj"))
-        project.remove(embeddedFramework)
-        _ = try project.save()
         for (path, text) in [
             "main.swift": "import AppIntents\n@_silgen_name(\"plugin_one\") func one() -> Int32\n@_silgen_name(\"plugin_two\") func two() -> Int32\n@_silgen_name(\"plugin_three\") func three() -> Int32\nprint(one() + two() + three())\n",
             "plugin.swift": "@_cdecl(\"plugin_one\") public func pluginOne() -> Int32 { 1 }\n",
@@ -575,6 +607,23 @@ final class StaticPackageIntegrationTests: XCTestCase {
                 current.path, dynamic.path, directory.appendingPathComponent("Cache").path], in: nil)
         }
         try run()
+        // The compiler must not see a fresh timestamp for unchanged module inputs.
+        let files = ["module.modulemap", "clang.rsp"].map { output.appendingPathComponent($0) }
+        let original = try files.map { try Data(contentsOf: $0) }
+        let attributes = try files.map { try FileManager.default.attributesOfItem(atPath: $0.path) }
+        // Unrelated generated attachments used to exhaust the aggregate 128 MiB budget.
+        let large = try write("Cache/\(signature).xcbuilddata/attachments/unrelated", "unrelated")
+        let handle = try FileHandle(forWritingTo: large)
+        try handle.truncate(atOffset: 129 * 1_024 * 1_024)
+        try handle.close()
+        try run()
+        for (index, file) in files.enumerated() {
+            let current = try FileManager.default.attributesOfItem(atPath: file.path)
+            XCTAssertEqual(try Data(contentsOf: file), original[index], file.path)
+            XCTAssertEqual(current[.systemFileNumber] as? NSNumber, attributes[index][.systemFileNumber] as? NSNumber, file.path)
+            XCTAssertEqual(current[.modificationDate] as? Date, attributes[index][.modificationDate] as? Date, file.path)
+        }
+        try FileManager.default.removeItem(at: large)
         let map = try String(contentsOf: output.appendingPathComponent("module.modulemap"), encoding: .utf8)
         XCTAssertTrue(map.contains(originalMap.path), map)
         XCTAssertTrue(map.contains("SDKBridge"), map)

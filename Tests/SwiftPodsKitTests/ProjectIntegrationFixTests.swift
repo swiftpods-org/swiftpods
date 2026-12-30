@@ -29,6 +29,25 @@ final class ProjectIntegrationFixTests: XCTestCase {
         try XcodeProject(path: directory.appendingPathComponent("App.xcodeproj"))
     }
 
+    /// Recreate the direct remote product written before the aggregate package migration.
+    private func directBar(in directory: URL, legacy: Bool = false) throws -> String {
+        var edited = try project(directory)
+        let app = try XCTUnwrap(edited.nativeTargets.first { $0.name == "App" })
+        let url = "https://github.com/a/Bar.git"
+        let key = "package:" + PackageLocation.canonical(url)
+        let package = edited.put(key, ["isa": "XCRemoteSwiftPackageReference", "repositoryURL": .string(url),
+            "requirement": ["kind": "exactVersion", "version": "1.0.0"]])
+        edited.append(package, to: "packageReferences", of: edited.rootID)
+        let productKey = legacy ? ProjectIntegration.legacyProductKey(target: app.name, package: key, product: "Bar")
+            : ProjectIntegration.productKey(targetID: app.id, package: key, product: "Bar")
+        let product = edited.put(productKey, ["isa": "XCSwiftPackageProductDependency", "package": .string(package), "productName": "Bar"])
+        edited.append(product, to: "packageProductDependencies", of: app.id)
+        let file = edited.put("build-file:" + product, ["isa": "PBXBuildFile", "productRef": .string(product)])
+        edited.append(file, to: "files", of: "A30000000000000000000001")
+        try edited.save()
+        return product
+    }
+
     private func podfile(_ directory: URL, _ text: String) throws {
         try text.write(to: directory.appendingPathComponent("Podfile"), atomically: true, encoding: .utf8)
     }
@@ -88,7 +107,7 @@ final class ProjectIntegrationFixTests: XCTestCase {
         let phases = phaseNames(installed, "MyApp")
         XCTAssertEqual(phases.filter { $0 == "[SwiftPods] Prepare" }.count, 1, "\(phases)")
         XCTAssertEqual(phases.filter { $0 == "[SwiftPods] Finish" }.count, 1, "\(phases)")
-        XCTAssertEqual(products(installed, "MyApp"), ["SwiftPods-MyApp", "Bar"])
+        XCTAssertEqual(products(installed, "MyApp"), ["SwiftPods-MyApp"])
         XCTAssertEqual(try installer(directory).install(InstallOptions()).projects[0].changes, [])
         assertNoDanglingReferences(installed)
 
@@ -143,34 +162,60 @@ final class ProjectIntegrationFixTests: XCTestCase {
         assertNoDanglingReferences(project)
     }
 
+    func testMigrationRetainsLegacyContainerAndRunnerIDsAndUserFiles() throws {
+        let directory = try fixture("target 'App' do\n  spm 'https://github.com/a/Bar.git', exact: '1.0.0'\nend\n")
+        _ = try installer(directory).install(.init())
+        let sdk = try directBar(in: directory, legacy: true)
+        var legacy = try project(directory)
+        let app = try XCTUnwrap(legacy.nativeTargets.first { $0.name == "App" })
+        let package = "package:local:SwiftPods/SwiftPodsDependencies"
+        let current = XcodeProject.identifier(ProjectIntegration.productKey(targetID: app.id, package: package, product: "SwiftPods-App"))
+        let old = XcodeProject.identifier(ProjectIntegration.legacyProductKey(target: app.name, package: package, product: "SwiftPods-App"))
+        var renames = [current: old, XcodeProject.identifier("build-file:" + current): XcodeProject.identifier("build-file:" + old)]
+        for phase in ["Prepare", "Finish"] {
+            renames[XcodeProject.identifier(ProjectIntegration.scriptKey(targetID: app.id, name: phase))] =
+                XcodeProject.identifier(ProjectIntegration.legacyScriptKey(target: app.name, name: phase))
+        }
+        let script = legacy.put("user:script", ["isa": "PBXShellScriptBuildPhase", "name": "Custom",
+            "shellScript": "echo ${PROJECT_DIR}/Pods/FirebaseCrashlytics/run"])
+        legacy.append(script, to: "buildPhases", of: app.id)
+        let group = XcodeProject.identifier(ProjectIntegration.groupKey)
+        let file = legacy.put("user:file", ["isa": "PBXFileReference", "path": "Notes.txt", "sourceTree": "SOURCE_ROOT"])
+        legacy.append(file, to: "children", of: group)
+        var text = legacy.serialized()
+        for (from, to) in renames { text = text.replacingOccurrences(of: from, with: to) }
+        try text.write(to: legacy.file, atomically: true, encoding: .utf8)
+        let before = try project(directory)
+
+        _ = try installer(directory).install(.init())
+        let migrated = try project(directory)
+        for id in Array(renames.values) + [script, file] {
+            XCTAssertNotNil(before[id])
+            XCTAssertEqual(migrated[id], before[id], id)
+        }
+        XCTAssertEqual(before.configurations(of: app.id), migrated.configurations(of: app.id))
+        for id in before.configurations(of: app.id).values { XCTAssertEqual(migrated[id], before[id]) }
+        XCTAssertTrue(migrated[group]!.strings("children").contains(file))
+        XCTAssertNil(migrated[sdk])
+        XCTAssertNil(migrated[XcodeProject.identifier("build-file:" + sdk)])
+        assertNoDanglingReferences(migrated)
+        XCTAssertEqual(try installer(directory).install(.init()).projects.flatMap(\.changes), [])
+        _ = try installer(directory).deintegrate()
+        let cleaned = try project(directory)
+        XCTAssertEqual(cleaned[group]?.strings("children"), [file])
+        XCTAssertEqual(cleaned[script], before[script])
+        assertNoDanglingReferences(cleaned)
+    }
+
     func testUpgradingALegacyInstallationKeepsTheUsersEntriesForItsProducts() throws {
         let url = "https://github.com/a/Bar.git"
         let directory = try fixture("target 'App' do\n  spm '\(url)', exact: '1.0.0', products: ['Bar']\nend\n")
         _ = try installer(directory).install(InstallOptions())
 
-        // Turn the installation into what SwiftPods 0.3.17 wrote: Bar's product and build file derive from "App".
+        let old = try directBar(in: directory, legacy: true)
         var legacy = try project(directory)
         let app = legacy.nativeTargets.first { $0.name == "App" }!.id
         let appTests = legacy.nativeTargets.first { $0.name == "AppTests" }!.id
-        let packageKey = "package:" + PackageLocation.canonical(url)
-        let current = XcodeProject.identifier(ProjectIntegration.productKey(targetID: app, package: packageKey, product: "Bar"))
-        let old = XcodeProject.identifier(ProjectIntegration.legacyProductKey(target: "App", package: packageKey, product: "Bar"))
-        let renames = [current: old, XcodeProject.identifier("build-file:" + current): XcodeProject.identifier("build-file:" + old)]
-        XCTAssertNotNil(legacy[current])
-        for (from, to) in renames {
-            legacy[to] = legacy[from]
-            legacy[from] = nil
-        }
-        for (id, object) in legacy.objects {
-            var updated = object
-            for (key, value) in object {
-                if let reference = value.string, let renamed = renames[reference] { updated[key] = .string(renamed) }
-                if let array = value.array {
-                    updated[key] = .array(array.map { $0.string.flatMap { renames[$0] }.map(PBXValue.string) ?? $0 })
-                }
-            }
-            legacy[id] = updated
-        }
         // Someone embeds Bar in a phase of their own.
         let embed = "B00000000000000000000001"
         let file = "B00000000000000000000002"
@@ -186,11 +231,12 @@ final class ProjectIntegrationFixTests: XCTestCase {
 
         let report = try installer(directory).install(InstallOptions())
         let installed = try project(directory)
-        XCTAssertNil(installed[old])
-        XCTAssertEqual(installed[file]?.string("productRef"), current)
+        XCTAssertNotNil(installed[old])
+        XCTAssertEqual(installed[file]?.string("productRef"), old)
+        XCTAssertNil(installed[XcodeProject.identifier("build-file:" + old)])
         XCTAssertEqual(installed[embed]?.strings("files"), [file])
-        XCTAssertEqual(products(installed, "App"), ["SwiftPods-App", "Bar"])
-        XCTAssertEqual(installed[appTests]?.strings("packageProductDependencies"), [current])
+        XCTAssertEqual(products(installed, "App"), ["SwiftPods-App"])
+        XCTAssertEqual(installed[appTests]?.strings("packageProductDependencies"), [old])
         XCTAssertFalse(report.notes.contains { $0.contains(file) }, "\(report.notes)")
         assertNoDanglingReferences(installed)
         XCTAssertEqual(try installer(directory).install(InstallOptions()).projects[0].changes, [])
@@ -202,6 +248,7 @@ final class ProjectIntegrationFixTests: XCTestCase {
         let url = "https://github.com/a/Bar.git"
         let directory = try fixture("target 'App' do\n  spm '\(url)', exact: '1.0.0', products: ['Bar']\nend\n")
         _ = try installer(directory).install(InstallOptions())
+        _ = try directBar(in: directory)
         let package = XcodeProject.identifier("package:" + PackageLocation.canonical(url))
 
         // Someone links another product of that package to AppTests in Xcode.
@@ -237,14 +284,41 @@ final class ProjectIntegrationFixTests: XCTestCase {
         XCTAssertNil(try project(directory)[package])
     }
 
-    func testAUserEntryForAProductSwiftPodsRemovesGoesWithIt() throws {
+    func testLocalProductSharedOnlyThroughAnotherTargetsProductListKeepsItsFolder() throws {
+        let directory = try fixture("target 'App' do\n  spm 'Bar', path: 'Vendor/Bar'\nend\n")
+        _ = try installer(directory).install(.init())
+        var old = try project(directory)
+        let app = try XCTUnwrap(old.nativeTargets.first { $0.name == "App" })
+        let tests = try XCTUnwrap(old.nativeTargets.first { $0.name == "AppTests" })
+        let group = XcodeProject.identifier(ProjectIntegration.groupKey)
+        let key = "package:local:Vendor/Bar"
+        let package = old.put(key, ["isa": "PBXFileReference", "lastKnownFileType": "wrapper", "name": "Bar",
+                                    "path": "Vendor/Bar", "sourceTree": "SOURCE_ROOT"])
+        old.append(package, to: "children", of: group)
+        let product = old.put(ProjectIntegration.productKey(targetID: app.id, package: key, product: "Bar"),
+                              ["isa": "XCSwiftPackageProductDependency", "productName": "Bar"])
+        old.append(product, to: "packageProductDependencies", of: app.id)
+        old.append(product, to: "packageProductDependencies", of: tests.id)
+        try old.save()
+
+        _ = try installer(directory).install(.init())
+        XCTAssertEqual(try installer(directory).install(.init()).projects.flatMap(\.changes), [])
+        _ = try installer(directory).deintegrate()
+        let clean = try project(directory)
+        XCTAssertEqual(products(clean, "AppTests"), ["Bar"])
+        XCTAssertEqual(clean[group]?.strings("children"), [package])
+        XCTAssertEqual(clean[package], old[package])
+        assertNoDanglingReferences(clean)
+    }
+
+    func testAUserEmbedForADirectProductSurvivesMigrationAndDeintegration() throws {
         let directory = try fixture("target 'App' do\n  spm 'https://github.com/a/Bar.git', exact: '1.0.0', products: ['Bar']\nend\n")
         _ = try installer(directory).install(InstallOptions())
 
         // Someone adds SwiftPods' Bar product to an Embed Frameworks phase of their own.
+        let product = try directBar(in: directory)
         var edited = try project(directory)
         let app = edited.nativeTargets.first { $0.name == "App" }!.id
-        let product = target(edited, "App").strings("packageProductDependencies").first { edited[$0]?.string("productName") == "Bar" }!
         let embed = "B00000000000000000000001"
         let file = "B00000000000000000000002"
         edited[file] = ["isa": "PBXBuildFile", "productRef": .string(product)]
@@ -255,11 +329,12 @@ final class ProjectIntegrationFixTests: XCTestCase {
         edited.append(embed, to: "buildPhases", of: app)
         try edited.save()
 
-        let report = try installer(directory).deintegrate()
-        XCTAssertTrue(report.notes.contains { $0.contains("PBXBuildFile \(file)") }, "\(report.notes)")
+        _ = try installer(directory).install(InstallOptions())
+        XCTAssertEqual(try installer(directory).install(InstallOptions()).projects[0].changes, [])
+        _ = try installer(directory).deintegrate()
         let clean = try project(directory)
-        XCTAssertNil(clean[file])
-        XCTAssertEqual(clean[embed]?.strings("files"), [])
+        XCTAssertEqual(clean[file]?.string("productRef"), product)
+        XCTAssertEqual(clean[embed]?.strings("files"), [file])
         assertNoDanglingReferences(clean)
     }
 
@@ -283,7 +358,7 @@ final class ProjectIntegrationFixTests: XCTestCase {
         var installed = try project(directory)
         XCTAssertEqual(target(installed, "Plugin").strings("buildPhases").filter { installed[$0]?.isa == "PBXFrameworksBuildPhase" }, [phase])
         XCTAssertTrue(installed[phase]!.strings("files").contains(file))
-        XCTAssertEqual(installed[phase]!.strings("files").count, 3, "SwiftPods-Plugin, Bar and the user's library")
+        XCTAssertEqual(installed[phase]!.strings("files").count, 2, "SwiftPods-Plugin and the user's library")
 
         _ = try installer(directory).deintegrate()
         installed = try project(directory)
@@ -292,7 +367,123 @@ final class ProjectIntegrationFixTests: XCTestCase {
         assertNoDanglingReferences(installed)
     }
 
-    // MARK: - Synchronized-folder base configurations
+    // MARK: - Base configurations
+
+    func testCopiesOfConfigurationsAndTargetsRecoverTheirOriginalBaseWithoutGeneratedFiles() throws {
+        let podfile = "platform :ios, '15.0'\ntarget 'App' do\nend\n"
+        let directory = try fixture(podfile, files: ["Config/App.xcconfig": "IPHONEOS_DEPLOYMENT_TARGET = 17.0\n"])
+        var source = try project(directory)
+        let app = try XCTUnwrap(source.nativeTargets.first { $0.name == "App" })
+        let tests = try XCTUnwrap(source.nativeTargets.first { $0.name == "AppTests" })
+        let release = try XCTUnwrap(source.configurations(of: app.id)["Release"])
+        let debug = try XCTUnwrap(source.configurations(of: app.id)["Debug"])
+        let copied = try XCTUnwrap(source.configurations(of: tests.id)["Debug"])
+        let list = try XCTUnwrap(source[app.id]?.string("buildConfigurationList"))
+        let file = source.put("user:config", ["isa": "PBXFileReference", "path": "Config/App.xcconfig", "sourceTree": "SOURCE_ROOT"])
+        let folder = source.put("user:folder", ["isa": "PBXFileSystemSynchronizedRootGroup", "path": "Config", "sourceTree": "SOURCE_ROOT"])
+        source[release]!["baseConfigurationReference"] = .string(file)
+        source[debug]!["baseConfigurationReferenceAnchor"] = .string(folder)
+        source[debug]!["baseConfigurationReferenceRelativePath"] = "App.xcconfig"
+        try source.save()
+        let installer = installer(directory)
+        _ = try installer.install(.init())
+
+        // Xcode duplicates the old reference with the rest of the configuration.
+        var edited = try project(directory)
+        var staging = try XCTUnwrap(edited[release])
+        staging["name"] = "Staging"
+        let id = edited.put("user:staging", staging)
+        edited.append(id, to: "buildConfigurations", of: list)
+        edited[copied]!["baseConfigurationReference"] = edited[debug]?["baseConfigurationReference"]
+        try edited.save()
+        try (podfile + "target 'AppTests' do\nend\n").write(to: directory.appendingPathComponent("Podfile"), atomically: true, encoding: .utf8)
+        try FileManager.default.removeItem(at: directory.appendingPathComponent("SwiftPods"))
+        _ = try installer.install(.init())
+        let installed = try project(directory)
+        for (configuration, target) in [(id, "App"), (copied, "AppTests")] {
+            let ref = try XCTUnwrap(installed[configuration]?.string("baseConfigurationReference"))
+            let path = try XCTUnwrap(installed[ref]?.string("path"))
+            XCTAssertTrue(path.contains("/BaseConfigurations/\(configuration)/"), path)
+            let text = try String(contentsOf: directory.appendingPathComponent(path), encoding: .utf8)
+            XCTAssertTrue(text.contains("Config/App.xcconfig"), text)
+            XCTAssertTrue(text.contains("/\(target).xcconfig"), text)
+            XCTAssertEqual(ProjectIntegration.baseDeploymentTarget("IPHONEOS_DEPLOYMENT_TARGET", configuration: configuration, project: installed), "17.0")
+        }
+        XCTAssertEqual(try installer.install(.init()).projects.flatMap(\.changes), [])
+        _ = try installer.deintegrate()
+        let restored = try project(directory)
+        XCTAssertEqual(restored[id]?.string("baseConfigurationReference"), file)
+        XCTAssertEqual(restored[copied]?.string("baseConfigurationReferenceAnchor"), folder)
+        XCTAssertEqual(restored[copied]?.string("baseConfigurationReferenceRelativePath"), "App.xcconfig")
+        XCTAssertNil(restored[copied]?["baseConfigurationReference"])
+        assertNoDanglingReferences(restored)
+    }
+
+    func testDeletedBaseReferenceWarnsAndDoesNotBlockInstallOrDeintegration() throws {
+        for reinstall in [false, true] {
+            let directory = try fixture("platform :ios, '15.0'\ntarget 'App' do\nend\n", files: ["App.xcconfig": "USER_FLAG = YES\n"])
+            var source = try project(directory)
+            let app = try XCTUnwrap(source.nativeTargets.first { $0.name == "App" })
+            let ids = source.configurations(of: app.id).values
+            let base = source.put("user:base", ["isa": "PBXFileReference", "path": "App.xcconfig", "sourceTree": "SOURCE_ROOT"])
+            for id in ids { source[id]!["baseConfigurationReference"] = .string(base) }
+            try source.save()
+            let installer = installer(directory)
+            _ = try installer.install(.init())
+            var edited = try project(directory)
+            edited.remove(base)
+            try edited.save()
+            let report = try reinstall ? installer.install(.init()) : installer.deintegrate()
+            XCTAssertEqual(report.notes.filter { $0.hasPrefix("warning:") && $0.contains(base) }.count, 1)
+            if reinstall {
+                let updated = try project(directory)
+                for id in ids {
+                    let ref = try XCTUnwrap(updated[id]?.string("baseConfigurationReference"))
+                    XCTAssertEqual(updated[ref]?.string("path"), "SwiftPods/Settings/App/App.xcconfig")
+                }
+                XCTAssertTrue(try installer.install(.init()).notes.isEmpty)
+                _ = try installer.deintegrate()
+            }
+            let clean = try project(directory)
+            for id in ids { XCTAssertNil(clean[id]?["baseConfigurationReference"]) }
+            assertNoDanglingReferences(clean)
+            XCTAssertEqual(try String(contentsOf: directory.appendingPathComponent("App.xcconfig"), encoding: .utf8), "USER_FLAG = YES\n")
+        }
+    }
+
+    func testMissingFileKeepsItsRegisteredBaseForRecovery() throws {
+        let directory = try fixture("target 'App' do\nend\n", files: ["Local.xcconfig": "LOCAL = 1\n"])
+        var source = try project(directory)
+        let app = try XCTUnwrap(source.nativeTargets.first { $0.name == "App" })
+        let debug = try XCTUnwrap(source.configurations(of: app.id)["Debug"])
+        let base = source.put("user:local", ["isa": "PBXFileReference", "path": "Local.xcconfig", "sourceTree": "SOURCE_ROOT"])
+        source[debug]!["baseConfigurationReference"] = .string(base)
+        try source.save()
+        let original = try Data(contentsOf: source.file)
+        let installer = installer(directory)
+        _ = try installer.install(.init())
+        let integrated = try Data(contentsOf: source.file)
+        let file = directory.appendingPathComponent("Local.xcconfig")
+        let installed = try project(directory)
+        let ref = try XCTUnwrap(installed[debug]?.string("baseConfigurationReference"))
+        let overlay = directory.appendingPathComponent(try XCTUnwrap(installed[ref]?.string("path")))
+        let contents = try String(contentsOf: overlay, encoding: .utf8)
+        let relative = Paths.relative(from: overlay.deletingLastPathComponent(), to: file)
+        XCTAssertTrue(contents.contains("#include \"\(relative)\""))
+
+        try FileManager.default.removeItem(at: file)
+        let report = try installer.install(.init())
+        XCTAssertTrue(report.notes.contains { $0.hasPrefix("warning:") && $0.contains("Local.xcconfig") })
+        XCTAssertEqual(try String(contentsOf: overlay, encoding: .utf8), contents)
+        XCTAssertEqual(try Data(contentsOf: source.file), integrated)
+
+        try "LOCAL = 2\n".write(to: file, atomically: true, encoding: .utf8)
+        XCTAssertTrue(try installer.install(.init()).notes.isEmpty)
+        XCTAssertEqual(try String(contentsOf: overlay, encoding: .utf8), contents)
+        XCTAssertEqual(try Data(contentsOf: source.file), integrated)
+        _ = try installer.deintegrate()
+        XCTAssertEqual(try Data(contentsOf: source.file), original)
+    }
 
     func testAnXcconfigInASynchronizedFolderIsTheBaseConfiguration() throws {
         let directory = try fixture(
@@ -306,11 +497,13 @@ final class ProjectIntegrationFixTests: XCTestCase {
         edited[debug]!["baseConfigurationReferenceRelativePath"] = "Config/App.xcconfig"
         try edited.save()
 
-        XCTAssertThrowsError(try installer(directory).install(InstallOptions())) { error in
-            let text = "\(error)"
-            XCTAssertTrue(text.contains("already uses Config/App.xcconfig as its Debug base configuration"), text)
-            XCTAssertTrue(text.contains("#include? \"../../SwiftPods/Settings/App/App.xcconfig\""), text)
-        }
+        _ = try installer(directory).install(.init())
+        let migrated = try project(directory)
+        let reference = try XCTUnwrap(migrated[debug]?.string("baseConfigurationReference"))
+        XCTAssertTrue(migrated[reference]?.string("path")?.hasSuffix("/\(folder)/Config/App.xcconfig") == true)
+        XCTAssertEqual(try installer(directory).install(.init()).projects.flatMap(\.changes), [])
+        _ = try installer(directory).deintegrate()
+        XCTAssertEqual(try project(directory)[debug], edited[debug])
         let config = directory.appendingPathComponent("Sources/Config/App.xcconfig")
         let configDirectory = config.deletingLastPathComponent()
         try FileManager.default.createDirectory(at: configDirectory.appendingPathComponent("Other/Nested"),
@@ -391,7 +584,7 @@ final class ProjectIntegrationFixTests: XCTestCase {
         _ = try installer(directory).install(InstallOptions())
         let scripts = directory.appendingPathComponent("SwiftPods/Scripts/App/Plugin")
         let prepare = try String(contentsOf: scripts.appendingPathComponent("prepare.sh"), encoding: .utf8)
-        XCTAssertTrue(prepare.contains(#"swiftpods_module_maps="${OBJROOT}/GeneratedModuleMaps${EFFECTIVE_PLATFORM_NAME}""#), prepare)
+        XCTAssertTrue(prepare.contains(#""${OBJROOT}/GeneratedModuleMaps${EFFECTIVE_PLATFORM_NAME}""#), prepare)
         XCTAssertFalse(prepare.contains("Intermediates.noindex"), prepare)
         let inputs = try String(contentsOf: scripts.appendingPathComponent("prepare.inputs.xcfilelist"), encoding: .utf8)
         XCTAssertTrue(inputs.contains("$(OBJROOT)/GeneratedModuleMaps$(EFFECTIVE_PLATFORM_NAME)\n"), inputs)

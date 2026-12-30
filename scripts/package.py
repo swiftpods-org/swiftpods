@@ -10,7 +10,6 @@ import shutil
 import subprocess
 import tarfile
 import tempfile
-import uuid
 from pathlib import Path
 
 from scripts.support.processes import run_checked, termination_signals
@@ -51,6 +50,57 @@ def swift_executable(environment):
     return str(executable)
 
 
+def verify_archive_install(binary, environment, temporary):
+    """Install a checksum-pinned file URL through the same extractor used for SDKs."""
+    with tempfile.TemporaryDirectory(prefix="swiftpods-archive-", dir=temporary) as owner:
+        root = Path(owner).resolve()
+        project = root / "App.xcodeproj"
+        project.mkdir()
+        (project / "project.pbxproj").write_text(
+            """// !$*UTF8*$!
+{
+    archiveVersion = 1;
+    objectVersion = 56;
+    objects = {
+        ROOT = {isa = PBXProject; mainGroup = GROUP; targets = (APP,); };
+        GROUP = {isa = PBXGroup; children = (); sourceTree = "<group>"; };
+        APP = {isa = PBXNativeTarget; name = App; productType = "com.apple.product-type.application";
+            buildConfigurationList = CONFIGS; buildPhases = (LINK,); };
+        LINK = {isa = PBXFrameworksBuildPhase; files = (); };
+        CONFIGS = {isa = XCConfigurationList; buildConfigurations = (DEBUG,); };
+        DEBUG = {isa = XCBuildConfiguration; name = Debug; buildSettings = {}; };
+    };
+    rootObject = ROOT;
+}
+"""
+        )
+        archive = root / "Kit.tar.gz"
+        contents = b'<plist version="1.0"><dict/></plist>'
+        info = tarfile.TarInfo("Kit.xcframework/Info.plist")
+        info.size = len(contents)
+        with tarfile.open(archive, mode="w:gz") as output:
+            output.addfile(info, io.BytesIO(contents))
+        digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+        (root / "Podfile").write_text(
+            "platform :ios, '15.0'\ntarget 'App' do\n"
+            f"  binary 'Kit', url: '{archive.as_uri()}', sha256: '{digest}'\n"
+            "end\n"
+        )
+        # Foundation caches must stay inside the fixture. The only URL is a
+        # local file. --offline would require the archive to be cached already.
+        run_checked(
+            [binary, "install", "--project-directory", root],
+            cwd=root,
+            env={**environment, "CFFIXED_USER_HOME": str(root)},
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            timeout=120,
+        )
+        installed = root / "SwiftPods/SwiftPodsBinaries/Artifacts/Kit/Kit.xcframework/Info.plist"
+        if not installed.is_file() or installed.read_bytes() != contents:
+            raise RuntimeError("Packaged CLI failed its binary archive installation smoke test")
+
+
 def verify_distribution(binary, environment, temporary, *, smoke_tests=True):
     actual = json.loads(
         run_checked(
@@ -74,75 +124,7 @@ def verify_distribution(binary, environment, temporary, *, smoke_tests=True):
     if "Usage: swiftpods <command> [options]" not in help_text:
         raise RuntimeError("Compiled CLI did not produce its expected help output")
 
-    # Compressed archives are parsed by a resource-limited hidden mode of this exact executable. Exercise that entry
-    # point after copying the single-file distribution so packaging can never accidentally ship only the parent side
-    # of the protocol.
-    with tempfile.TemporaryDirectory(prefix="swiftpods-worker-smoke-", dir=temporary) as owner:
-        archive = Path(owner) / "archive.tar.gz"
-        contents = b"worker-smoke"
-        information = tarfile.TarInfo("Kit.xcframework/Info.plist")
-        information.size = len(contents)
-        information.mode = 0o644
-        with tarfile.open(archive, mode="w:gz") as output:
-            output.addfile(information, io.BytesIO(contents))
-        archive_descriptor = os.open(archive, os.O_RDONLY)
-        executable_descriptor = os.open(binary, os.O_RDONLY)
-        parent_reader, parent_writer = os.pipe()
-        nonce = str(uuid.uuid4())
-        try:
-            worker = json.loads(
-                run_checked(
-                    [
-                        binary,
-                        "--swiftpods-internal-archive-worker-v1",
-                        "1",
-                        "inspect",
-                        archive_descriptor,
-                        -1,
-                        executable_descriptor,
-                        parent_reader,
-                        nonce,
-                    ],
-                    env=environment,
-                    stdin=subprocess.DEVNULL,
-                    stdout=subprocess.PIPE,
-                    pass_fds=(archive_descriptor, executable_descriptor, parent_reader),
-                    timeout=60,
-                ).stdout
-            )
-        finally:
-            os.close(parent_writer)
-            os.close(parent_reader)
-            os.close(executable_descriptor)
-            os.close(archive_descriptor)
-        inspection = worker.get("inspection", {})
-        if (
-            worker.get("protocolVersion") != 1
-            or worker.get("nonce") != nonce
-            or inspection.get("format") != "tar"
-            or inspection.get("bytes") != len(contents)
-        ):
-            raise RuntimeError("Packaged CLI failed its isolated archive-worker smoke test")
-
-        # The direct protocol check above cannot prove that the release parent can rediscover, pin and authenticate its
-        # own mapped vnode. Exercise the complete authenticated copy -> inspect worker -> extract worker path too.
-        parent = json.loads(
-            run_checked(
-                [
-                    binary,
-                    "--swiftpods-internal-archive-parent-probe-v1",
-                    "1",
-                    archive,
-                    hashlib.sha256(archive.read_bytes()).hexdigest(),
-                ],
-                env=environment,
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.PIPE,
-                timeout=120,
-            ).stdout
-        )
-        if parent != {"protocolVersion": 1, "bytes": len(contents)}:
-            raise RuntimeError("Packaged CLI failed its parent-to-worker archive smoke test")
+    verify_archive_install(binary, environment, temporary)
 
     # Exercise the staged release executable through its CLI, ManifestReader and linked
     # libraries without consulting the network or modifying a real user project.

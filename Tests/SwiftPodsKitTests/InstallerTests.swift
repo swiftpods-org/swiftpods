@@ -123,37 +123,31 @@ final class InstallerTests: XCTestCase {
             end
             """)
         let report = try installer(directory).install(InstallOptions())
-        XCTAssertTrue(report.projects[0].changes.contains { $0.description == "Added local package SwiftPods/SwiftPodsDependencies" })
+        XCTAssertTrue(report.projects[0].changes.contains { $0.description == "Added local package SwiftPods/SwiftPodsDependencies/SwiftPodsDependencies-App" })
 
-        // Swift products are direct target dependencies, so Clang and Objective-C can see their modules. The
-        // generated package remains the stable binary-SDK container.
         let installed = try project(directory)
-        let repositories = installed.project.strings("packageReferences").compactMap { installed[$0]?.string("repositoryURL") }.sorted()
-        XCTAssertEqual(repositories, [
-            "https://github.com/firebase/firebase-ios-sdk.git",
-            "https://github.com/pointfreeco/swift-snapshot-testing.git",
-        ])
-        XCTAssertEqual(localPackages(installed), ["SwiftPods/SwiftPodsDependencies", "Modules/Networking"])
-        XCTAssertEqual(products(installed, "App"), ["SwiftPods-App", "FirebaseCore", "FirebaseAnalytics", "Networking"])
-        XCTAssertEqual(linked(installed, "App"), ["SwiftPods-App", "FirebaseCore", "FirebaseAnalytics", "Networking"])
+        XCTAssertEqual(installed.project.strings("packageReferences"), [])
+        let roots = ["App", "AppTests", "Plugin"].map { "SwiftPods/SwiftPodsDependencies/SwiftPodsDependencies-" + $0 }
+        XCTAssertEqual(localPackages(installed), roots + ["SwiftPods/SwiftPodsBinaries"])
+        for name in ["App", "AppTests", "Plugin"] {
+            XCTAssertEqual(products(installed, name), ["SwiftPods-\(name)"])
+            XCTAssertEqual(linked(installed, name), ["SwiftPods-\(name)"])
+            XCTAssertEqual(target(installed, name).strings("dependencies").compactMap { installed[$0]?.string("productRef") }
+                .compactMap { installed[$0]?.string("productName") }, ["SwiftPodsCompileOnly-\(name)"])
+        }
         XCTAssertNil(installed[target(installed, "App").strings("packageProductDependencies")[0]]?["package"], "Local products name no package")
         XCTAssertEqual(phaseNames(installed, "App"), ["[SwiftPods] Prepare", "PBXSourcesBuildPhase", "PBXFrameworksBuildPhase", "[SwiftPods] Finish"])
-        XCTAssertEqual(products(installed, "AppTests"), ["SwiftPods-AppTests", "SnapshotTesting"])
-        XCTAssertEqual(products(installed, "Plugin"), [])
-        XCTAssertEqual(linked(installed, "Plugin"), [], "link: false must not put SDK objects into a static archive")
-        XCTAssertEqual(target(installed, "Plugin").strings("dependencies").compactMap { installed[$0]?.string("productRef") }
-            .compactMap { installed[$0]?.string("productName") }, ["SwiftPods-Plugin", "FirebaseCore"])
 
-        // The generated package carries only binaries; Xcode owns Swift package requirements and products directly.
-        let manifest = try generated(directory, "SwiftPodsDependencies/Package.swift")
+        let manifest = try generated(directory, "SwiftPodsDependencies/SwiftPodsDependencies-App/Package.swift")
+        let tests = try generated(directory, "SwiftPodsDependencies/SwiftPodsDependencies-AppTests/Package.swift")
+        XCTAssertFalse(tests.contains("firebase-ios-sdk"))
+        XCTAssertFalse(manifest.contains("swift-snapshot-testing"))
         XCTAssertTrue(manifest.contains(#"platforms: [.iOS("15.0")]"#), manifest)
-        XCTAssertFalse(manifest.contains("firebase-ios-sdk"), manifest)
-        XCTAssertFalse(manifest.contains("swift-snapshot-testing"), manifest)
-        XCTAssertFalse(manifest.contains("Modules/Networking"), manifest)
-        let firebase = installed.project.strings("packageReferences").compactMap { installed[$0] }
-            .first { $0.string("repositoryURL") == "https://github.com/firebase/firebase-ios-sdk.git" }
-        XCTAssertEqual(firebase?["requirement"]?.dictionary?["kind"]?.string, "upToNextMajorVersion")
-        XCTAssertEqual(firebase?["requirement"]?.dictionary?["minimumVersion"]?.string, "13.0.0")
+        XCTAssertTrue(manifest.contains(#".package(url: "https://github.com/firebase/firebase-ios-sdk.git", from: "13.0.0")"#), manifest)
+        XCTAssertTrue(tests.contains(#".package(url: "https://github.com/pointfreeco/swift-snapshot-testing.git", exact: "1.18.0")"#), tests)
+        XCTAssertTrue(manifest.contains(#".package(path: "../../../Modules/Networking")"#), manifest)
+        XCTAssertTrue(manifest.contains(#".product(name: "Networking", package: "networking")"#), manifest)
+        XCTAssertTrue(manifest.contains(#".product(name: "FirebaseAnalytics", package: "firebase-ios-sdk")"#), manifest)
 
         // Script phases run generated scripts; groups' scripts come first.
         let prepare = try generated(directory, "Scripts/App/App/prepare.sh")
@@ -164,11 +158,13 @@ final class InstallerTests: XCTestCase {
         XCTAssertTrue(try generated(directory, "Scripts/Podfile.sha256").hasSuffix("  Podfile\n"))
 
         let settings = directory.appendingPathComponent("SwiftPods/Settings/App/App.xcconfig")
-        XCTAssertEqual(
-            try String(contentsOf: settings, encoding: .utf8),
-            "// Generated by SwiftPods from the Podfile. Do not edit.\n"
-                + "LD_RUNPATH_SEARCH_PATHS = $(inherited) @executable_path/Frameworks\n"
-                + "OTHER_LDFLAGS = $(inherited) -ObjC\n")
+        let config = try String(contentsOf: settings, encoding: .utf8)
+        XCTAssertTrue(config.contains("LD_RUNPATH_SEARCH_PATHS = $(inherited) @executable_path/Frameworks\n"))
+        XCTAssertTrue(config.contains("OTHER_LDFLAGS = $(inherited) -ObjC\n"))
+        XCTAssertTrue(config.contains("$(OBJROOT)/GeneratedModuleMaps$(EFFECTIVE_PLATFORM_NAME)"))
+        XCTAssertFalse(config.contains("SwiftPodsPackageModules/clang.rsp"))
+        XCTAssertFalse(prepare.contains("package-modules.swift"))
+        XCTAssertFalse(try generated(directory, "Scripts/App/App/prepare.inputs.xcfilelist").contains("XCBuildData"))
         let configurations = installed.configurations(of: installed.nativeTargets[0].id).values
         XCTAssertTrue(configurations.allSatisfy { installed[$0]?.string("baseConfigurationReference") != nil })
 
@@ -196,7 +192,7 @@ final class InstallerTests: XCTestCase {
                     "// swift-tools-version: 5.9\nimport PackageDescription\nlet package = Package(name: \"Networking\")\n",
             ])
         _ = try installer(directory).install(InstallOptions())
-        let package = directory.appendingPathComponent("SwiftPods/SwiftPodsDependencies", isDirectory: true)
+        let package = directory.appendingPathComponent("SwiftPods/SwiftPodsDependencies/SwiftPodsDependencies-App", isDirectory: true)
         let manifest = package.appendingPathComponent("Package.swift")
         let generatedManifest = try Data(contentsOf: manifest)
         let products = package.appendingPathComponent("build/SwiftExplicitPrecompiledModules", isDirectory: true)
@@ -316,7 +312,7 @@ final class InstallerTests: XCTestCase {
         }
     }
 
-    func testChangingThePodfileUpdatesDirectProductsAndGeneratedFiles() throws {
+    func testChangingThePodfileUpdatesOnlyGeneratedFiles() throws {
         let directory = try fixture(
             """
             platform :ios, '15.0'
@@ -340,22 +336,17 @@ final class InstallerTests: XCTestCase {
             end
             """.write(to: directory.appendingPathComponent("Podfile"), atomically: true, encoding: .utf8)
         let report = try installer(directory).install(InstallOptions())
-        XCTAssertFalse(report.projects[0].changes.isEmpty)
+        XCTAssertEqual(report.projects[0].changes, [])
         let installed = try project(directory)
-        XCTAssertNotEqual(try String(contentsOf: installed.file, encoding: .utf8), text)
-        XCTAssertEqual(products(installed, "App"), [
-            "SwiftPods-App", "Alamofire", "FirebaseCore", "FirebaseAnalytics", "DatadogCore",
-        ])
-        let references = installed.project.strings("packageReferences").compactMap { installed[$0] }
-        XCTAssertEqual(Set(references.compactMap { $0.string("repositoryURL") }), Set([
-            "https://github.com/Alamofire/Alamofire.git",
-            "https://github.com/firebase/firebase-ios-sdk.git",
-            "https://github.com/DataDog/dd-sdk-ios.git",
-        ]))
-        let firebase = references.first { $0.string("repositoryURL") == "https://github.com/firebase/firebase-ios-sdk.git" }
-        XCTAssertEqual(firebase?["requirement"]?.dictionary?["version"]?.string, "13.1.0")
-        let datadog = references.first { $0.string("repositoryURL") == "https://github.com/DataDog/dd-sdk-ios.git" }
-        XCTAssertEqual(datadog?["requirement"]?.dictionary?["minimumVersion"]?.string, "3.15.0")
+        XCTAssertEqual(try String(contentsOf: installed.file, encoding: .utf8), text)
+        XCTAssertEqual(products(installed, "App"), ["SwiftPods-App"])
+        XCTAssertTrue(installed.project.strings("packageReferences").isEmpty)
+        let manifest = try generated(directory, "SwiftPodsDependencies/SwiftPodsDependencies-App/Package.swift")
+        XCTAssertTrue(manifest.contains(#""https://github.com/firebase/firebase-ios-sdk.git", exact: "13.1.0""#))
+        XCTAssertTrue(manifest.contains(#""https://github.com/DataDog/dd-sdk-ios.git", from: "3.15.0""#))
+        for product in ["Alamofire", "FirebaseCore", "FirebaseAnalytics", "DatadogCore"] {
+            XCTAssertTrue(manifest.contains(".product(name: \"\(product)\""), manifest)
+        }
         XCTAssertTrue(try generated(directory, "Settings/App/App.xcconfig").contains("OTHER_LDFLAGS = -ObjC"))
         XCTAssertTrue(try generated(directory, "Scripts/App/App/finish.sh").contains("SwiftPods: Upload"))
     }
@@ -374,10 +365,6 @@ final class InstallerTests: XCTestCase {
         let app = old.nativeTargets.first { $0.name == "App" }!.id
         let remote = "package:" + PackageLocation.canonical("https://github.com/firebase/firebase-ios-sdk.git")
         let local = "package:local:Modules/Networking"
-        // 0.2 had these products under identifiers derived from the target's name, not the ones just installed.
-        for (key, product) in [(remote, "FirebaseCore"), (local, "Networking")] {
-            old.remove(XcodeProject.identifier(ProjectIntegration.productKey(targetID: app, package: key, product: product)))
-        }
         old[XcodeProject.identifier(remote)] = [
             "isa": "XCRemoteSwiftPackageReference", "repositoryURL": "https://github.com/firebase/firebase-ios-sdk.git",
             "requirement": ["kind": "upToNextMajorVersion", "minimumVersion": "13.0.0"],
@@ -401,11 +388,11 @@ final class InstallerTests: XCTestCase {
         try old.save()
 
         let changes = try installer(directory).install(InstallOptions()).projects[0].changes.map(\.description)
-        XCTAssertTrue(changes.contains("Updated local package Modules/Networking"), "\(changes)")
-        XCTAssertTrue(changes.contains("Updated product Networking in App"), "\(changes)")
+        XCTAssertTrue(changes.contains("Removed local package Modules/Networking"), "\(changes)")
+        XCTAssertTrue(changes.contains("Removed product Networking in App"), "\(changes)")
         XCTAssertTrue(changes.contains { $0.contains("script phase [SwiftPods] Upload") }, "\(changes)")
         let converted = try project(directory)
-        XCTAssertEqual(products(converted, "App"), ["SwiftPods-App", "FirebaseCore", "Networking"])
+        XCTAssertEqual(products(converted, "App"), ["SwiftPods-App"])
         XCTAssertEqual(try installer(directory).install(InstallOptions()).projects[0].changes, [])
     }
 
@@ -447,15 +434,12 @@ final class InstallerTests: XCTestCase {
         let report = try installer(directory).install(InstallOptions())
         let after = try project(directory)
         let urls = after.project.strings("packageReferences").compactMap { after[$0]?.string("repositoryURL") }
-        XCTAssertEqual(Set(urls), Set(["https://github.com/user/Own.git", "https://github.com/a/Kit.git"]))
-        XCTAssertEqual(products(after, "App"), ["SwiftPods-App", "Kit"])
-        XCTAssertTrue(report.projects[0].changes.contains { $0.description == "Removed package https://github.com/a/Extra.git" })
-        XCTAssertTrue(report.projects[0].changes.contains { $0.description == "Removed product Extra in App" })
-        let manifest = try generated(directory, "SwiftPodsDependencies/Package.swift")
+        XCTAssertEqual(urls, ["https://github.com/user/Own.git"])
+        XCTAssertEqual(products(after, "App"), ["SwiftPods-App"])
+        XCTAssertEqual(report.projects[0].changes, [])
+        let manifest = try generated(directory, "SwiftPodsDependencies/SwiftPodsDependencies-App/Package.swift")
         XCTAssertFalse(manifest.contains("Extra"), manifest)
-        let kit = after.project.strings("packageReferences").compactMap { after[$0] }
-            .first { $0.string("repositoryURL") == "https://github.com/a/Kit.git" }
-        XCTAssertEqual(kit?["requirement"]?.dictionary?["version"]?.string, "1.1.0")
+        XCTAssertTrue(manifest.contains(#".package(url: "https://github.com/a/Kit.git", exact: "1.1.0")"#), manifest)
     }
 
     func testForeignReferencesNeedAdoption() throws {
@@ -477,10 +461,9 @@ final class InstallerTests: XCTestCase {
         let after = try project(directory)
         XCTAssertNil(after["B00000000000000000000001"])
         XCTAssertNil(after["B00000000000000000000002"])
-        XCTAssertEqual(after.project.strings("packageReferences"), [
-            XcodeProject.identifier("package:" + PackageLocation.canonical("https://github.com/a/Kit")),
-        ])
-        XCTAssertEqual(products(after, "App"), ["SwiftPods-App", "Kit"])
+        XCTAssertEqual(after.project.strings("packageReferences"), [])
+        XCTAssertEqual(products(after, "App"), ["SwiftPods-App"])
+        XCTAssertTrue(try generated(directory, "SwiftPodsDependencies/SwiftPodsDependencies-App/Package.swift").contains(#".product(name: "Kit", package: "kit")"#))
     }
 
     func testBinariesBecomeAGeneratedPackage() throws {
@@ -507,17 +490,17 @@ final class InstallerTests: XCTestCase {
         XCTAssertTrue(FileManager.default.fileExists(atPath: package.appendingPathComponent("Artifacts/Core/Core.xcframework/Info.plist").path))
 
         let installed = try project(directory)
-        XCTAssertEqual(localPackages(installed), ["SwiftPods/SwiftPodsDependencies", "SwiftPods/SwiftPodsBinaries"])
+        XCTAssertEqual(localPackages(installed), ["SwiftPods/SwiftPodsDependencies/SwiftPodsDependencies-App", "SwiftPods/SwiftPodsBinaries"])
         XCTAssertEqual(products(installed, "App"), ["SwiftPods-App"])
-        let dependencies = try generated(directory, "SwiftPodsDependencies/Package.swift")
-        XCTAssertTrue(dependencies.contains(#".package(path: "../SwiftPodsBinaries")"#), dependencies)
+        let dependencies = try generated(directory, "SwiftPodsDependencies/SwiftPodsDependencies-App/Package.swift")
+        XCTAssertTrue(dependencies.contains(#".package(path: "../../SwiftPodsBinaries")"#), dependencies)
         XCTAssertTrue(dependencies.contains(#".product(name: "Ads", package: "SwiftPodsBinaries")"#), dependencies)
 
         // Swift Package Manager accepts the generated manifests.
         let dump = try ProcessRunner().run("/usr/bin/xcrun", ["swift", "package", "dump-package"], in: package)
         XCTAssertTrue(dump.contains("\"AdsLinkage\""))
         let dependencyDump = try ProcessRunner().run(
-            "/usr/bin/xcrun", ["swift", "package", "dump-package"], in: directory.appendingPathComponent("SwiftPods/SwiftPodsDependencies"))
+            "/usr/bin/xcrun", ["swift", "package", "dump-package"], in: directory.appendingPathComponent("SwiftPods/SwiftPodsDependencies/SwiftPodsDependencies-App"))
         XCTAssertTrue(dependencyDump.contains("\"SwiftPods_App\""))
 
         let modified = try FileManager.default.attributesOfItem(atPath: package.appendingPathComponent("Package.swift").path)[.modificationDate] as? Date
@@ -614,18 +597,21 @@ final class InstallerTests: XCTestCase {
         XCTAssertEqual(
             try generated(directory, "Settings/App/App.xcconfig"),
             "// Generated by SwiftPods from the Podfile. Do not edit.\n"
-                + "LD_RUNPATH_SEARCH_PATHS = $(inherited) @executable_path/Frameworks\n")
+                + "LD_RUNPATH_SEARCH_PATHS = $(inherited) @executable_path/Frameworks\n"
+                + "USE_RECURSIVE_SCRIPT_INPUTS_IN_SCRIPT_PHASES = YES\n")
+        XCTAssertTrue(try generated(directory, "Scripts/App/App/finish.inputs.xcfilelist").contains("$(FRAMEWORKS_FOLDER_PATH)"))
+        XCTAssertEqual(
+            try generated(directory, "Scripts/App/App/finish.outputs.xcfilelist"),
+            "$(DERIVED_FILE_DIR)/SwiftPodsEmbeddedFrameworks.txt\n")
         XCTAssertTrue(try generated(directory, "Scripts/App/App/finish.sh").contains(TargetScripts.embedFrameworks))
         XCTAssertFalse(FileManager.default.fileExists(atPath: directory.appendingPathComponent("SwiftPods/Scripts/App/App/prepare.sh").path))
         XCTAssertFalse(try generated(directory, "Scripts/App/Plugin/finish.sh").contains(TargetScripts.embedFrameworks))
         try "target 'Plugin' do\n  spm 'https://github.com/Alamofire/Alamofire.git', '~> 5.10'\n  binary 'Ads', path: 'Vendor/Ads.xcframework'\nend\n"
             .write(to: directory.appendingPathComponent("Podfile"), atomically: true, encoding: .utf8)
         try makeXCFramework(directory.appendingPathComponent("Vendor/Ads.xcframework"))
-        XCTAssertEqual(try installer(directory).install(InstallOptions()).projects[0].changes.map(\.description), [
-            "Added local package SwiftPods/SwiftPodsBinaries",
-            "Updated package https://github.com/Alamofire/Alamofire.git",
-        ])
-        XCTAssertEqual(products(try project(directory), "Plugin"), ["SwiftPods-Plugin", "Alamofire"])
+        XCTAssertEqual(try installer(directory).install(InstallOptions()).projects[0].changes, [])
+        XCTAssertEqual(products(try project(directory), "Plugin"), ["SwiftPods-Plugin"])
+        XCTAssertTrue(try generated(directory, "SwiftPodsDependencies/SwiftPodsDependencies-Plugin/Package.swift").contains(#".product(name: "Ads", package: "SwiftPodsBinaries")"#))
 
         // Declared, App keeps the embedding after its own scripts.
         try "target 'App' do\n  script_phase name: 'Upload', script: 'upload'\nend\ntarget 'Plugin' do\nend\n"
@@ -654,8 +640,8 @@ final class InstallerTests: XCTestCase {
         let installer = Installer(directory: ios, project: root.appendingPathComponent("App.xcodeproj"), cache: cache)
         _ = try installer.install(InstallOptions())
         let installed = try project(root)
-        XCTAssertEqual(products(installed, "App"), ["SwiftPods-App", "Alamofire"])
-        XCTAssertEqual(localPackages(installed), ["ios/SwiftPods/SwiftPodsDependencies"])
+        XCTAssertEqual(products(installed, "App"), ["SwiftPods-App"])
+        XCTAssertEqual(localPackages(installed), ["ios/SwiftPods/SwiftPodsDependencies/SwiftPodsDependencies-App", "ios/SwiftPods/SwiftPodsBinaries"])
         let prepare = try String(contentsOf: ios.appendingPathComponent("SwiftPods/Scripts/App/App/prepare.sh"), encoding: .utf8)
         XCTAssertTrue(prepare.contains(#"cd "${SRCROOT}/"'ios'"#), prepare)
 
@@ -872,8 +858,8 @@ final class InstallerTests: XCTestCase {
             _ = try configuredInstaller().install(options)
         }
         func urls() throws -> [String] {
-            let installed = try project(directory)
-            return installed.project.strings("packageReferences").compactMap { installed[$0]?.string("repositoryURL") }
+            let manifest = try generated(directory, "SwiftPodsDependencies/SwiftPodsDependencies-App/Package.swift")
+            return manifest.components(separatedBy: ".package(url: \"").dropFirst().compactMap { $0.components(separatedBy: "\"").first }
         }
         try install()
         XCTAssertEqual(try urls(), ["https://github.com/a/Kit.git"])
@@ -1139,6 +1125,18 @@ final class InstallerTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: directory.appendingPathComponent(SwiftPodsLock.fileName).path))
     }
 
+    func testResolveRejectsMissingRemotePinsEvenWhenXcodeReportsSuccess() throws {
+        let directory = try fixture("target 'App' do\n  spm 'https://github.com/a/Kit.git', exact: '1.0.0'\nend\n")
+        let installer = Installer(directory: directory, runner: RecordingRunner())
+        var options = InstallOptions()
+        options.resolve = true
+        XCTAssertThrowsError(try installer.install(options)) {
+            XCTAssertTrue("\($0)".contains("has no pin"), "\($0)")
+        }
+        XCTAssertEqual(try String(contentsOf: project(directory).file, encoding: .utf8), Fixtures.project)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: directory.appendingPathComponent("SwiftPods").path))
+    }
+
     func testResolveValidationFailureRollsBackCreatedPathAndProject() throws {
         let directory = try fixture(
             "target 'App' do\n  spm 'https://github.com/a/Kit.git', exact: '1.0.0'\nend\n")
@@ -1173,13 +1171,58 @@ final class InstallerTests: XCTestCase {
         XCTAssertEqual(restoredStatus.st_mode & 0o7777, originalStatus.st_mode & 0o7777)
     }
 
+    func testUpdateUnlocksOnlyMovableRequirementsAndRestoresPinsOnFailure() throws {
+        let directory = try fixture("""
+            target 'App' do
+              spm 'https://example.com/Move.git', '~> 1.1'
+              spm 'https://example.com/Track.git', branch: 'main'
+              spm 'https://example.com/Fixed.git', exact: '1.0.0'
+            end
+            """)
+        let resolved = PackageResolved.location(project: directory.appendingPathComponent("App.xcodeproj"))
+        try FileManager.default.createDirectory(at: resolved.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let original = Data("""
+            {"version":3,"originHash":"old","pins":[
+              {"location":"https://example.com/Move.git","state":{"version":"1.1.0"}},
+              {"location":"https://example.com/Track.git","state":{"branch":"main"}},
+              {"location":"https://example.com/Fixed.git","state":{"version":"1.0.0"}},
+              {"location":"https://example.com/Other.git","state":{"version":"2.0.0"}},
+              {"kind":"registry","identity":"org.registry","state":{"version":"3.0.0"}}
+            ]}
+            """.utf8)
+        try original.write(to: resolved)
+        let runner = RecordingRunner { _, arguments, _ in
+            let flag = try XCTUnwrap(arguments.firstIndex(of: "-clonedSourcePackagesDirPath"))
+            XCTAssertTrue(FileManager.default.fileExists(atPath: arguments[flag + 1]))
+            let root = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: resolved)) as? [String: Any])
+            XCTAssertNil(root["originHash"])
+            let pins = try XCTUnwrap(root["pins"] as? [[String: Any]])
+            XCTAssertEqual(pins.compactMap { $0["location"] as? String }, ["https://example.com/Fixed.git", "https://example.com/Other.git"])
+            XCTAssertEqual(pins.last?["identity"] as? String, "org.registry")
+            throw SwiftPodsError("Simulated resolver failure")
+        }
+        let installer = Installer(directory: directory, runner: runner, cache: directory.appendingPathComponent(".cache"))
+        _ = try installer.install(.init())
+        let before = try Data(contentsOf: project(directory).file)
+        var options = InstallOptions()
+        options.updatePackages = true
+        XCTAssertThrowsError(try installer.install(options)) {
+            XCTAssertTrue(String(describing: $0).contains("Simulated resolver failure"))
+        }
+        XCTAssertEqual(try Data(contentsOf: resolved), original)
+        XCTAssertEqual(try Data(contentsOf: project(directory).file), before)
+        let arguments = try XCTUnwrap(runner.invocations.last?.arguments)
+        let index = try XCTUnwrap(arguments.firstIndex(of: "-clonedSourcePackagesDirPath"))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: arguments[index + 1]))
+    }
+
     private func resolverMetadataFixture() throws -> (directory: URL, resolved: URL, package: URL) {
         let directory = try fixture(
             "target 'App' do\n  spm 'https://github.com/a/Kit.git', exact: '1.0.0', products: ['Kit']\nend\n")
         let resolved = PackageResolved.location(project: directory.appendingPathComponent("App.xcodeproj"))
         try FileManager.default.createDirectory(at: resolved.deletingLastPathComponent(), withIntermediateDirectories: true)
         try Data(#"{"pins":[{"identity":"kit","kind":"remoteSourceControl","location":"https://github.com/a/Kit.git","state":{"revision":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","version":"1.0.0"}}],"version":3}"#.utf8).write(to: resolved)
-        return (directory, resolved, directory.appendingPathComponent("SwiftPods/SwiftPodsDependencies"))
+        return (directory, resolved, directory.appendingPathComponent("SwiftPods/SwiftPodsDependencies/SwiftPodsDependencies-App"))
     }
 
     private func createResolverMetadata(in package: URL) throws {
@@ -1205,15 +1248,12 @@ final class InstallerTests: XCTestCase {
         _ = try installer.install(options)
         XCTAssertTrue(try installer.install(InstallOptions()).projects.flatMap(\.changes).isEmpty)
         XCTAssertTrue(FileManager.default.fileExists(atPath: fixture.package.appendingPathComponent(".swiftpm/workspace-state.json").path))
-        // Replacement and removal also retain full-tree CAS/cleanup, including Xcode's writable metadata.
+        // A changed requirement replaces the generated package, including its stale resolver cache.
         try Data("target 'App' do\n  spm 'https://github.com/a/Kit.git', exact: '2.0.0', products: ['Kit']\nend\n".utf8)
             .write(to: fixture.directory.appendingPathComponent("Podfile"))
-        _ = try installer.install(InstallOptions())
-        let installed = try project(fixture.directory)
-        let kit = installed.project.strings("packageReferences").compactMap { installed[$0] }
-            .first { $0.string("repositoryURL") == "https://github.com/a/Kit.git" }
-        XCTAssertEqual(kit?["requirement"]?.dictionary?["version"]?.string, "2.0.0")
-        XCTAssertTrue(FileManager.default.fileExists(atPath: fixture.package.appendingPathComponent(".swiftpm/workspace-state.json").path))
+        XCTAssertEqual(try installer.install(InstallOptions()).projects.flatMap(\.changes), [])
+        XCTAssertTrue(try generated(fixture.directory, "SwiftPodsDependencies/SwiftPodsDependencies-App/Package.swift").contains(#"exact: "2.0.0""#))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: fixture.package.appendingPathComponent(".swiftpm/workspace-state.json").path))
         let report = try installer.deintegrate()
         XCTAssertEqual(report.notes, [])
         XCTAssertFalse(FileManager.default.fileExists(atPath: fixture.directory.appendingPathComponent("SwiftPods").path))
@@ -1327,6 +1367,67 @@ final class InstallerTests: XCTestCase {
         XCTAssertTrue(invocation.arguments.contains("-onlyUsePackageVersionsFromResolvedFile"), "\(invocation.arguments)")
         XCTAssertTrue(invocation.arguments.contains("-skipPackageUpdates"), "\(invocation.arguments)")
         XCTAssertEqual(try Data(contentsOf: resolved), Data(contents.utf8))
+    }
+
+    func testMissingDeploymentSettingUsesOnlyTheTargetsLocalProducts() throws {
+        let directory = try fixture("""
+            platform :ios, '15.0'
+            target 'App' do
+              spm 'Kit', path: 'Vendor/Kit'
+              spm 'Tools', path: 'Vendor/Tools', link: false
+            end
+            target 'Plugin' do
+              spm 'Kit', path: 'Vendor/Kit'
+            end
+            """, files: ["Vendor/Kit/Package.swift": "", "Vendor/Tools/Package.swift": ""])
+        var edited = try project(directory)
+        let reference = edited.put("user:shared", ["isa": "PBXFileReference", "path": "Shared.xcconfig", "sourceTree": "SOURCE_ROOT"])
+        for target in edited.nativeTargets where ["App", "Plugin"].contains(target.name) {
+            for id in edited.configurations(of: target.id).values { edited[id]!["baseConfigurationReference"] = .string(reference) }
+        }
+        try edited.save()
+        let runner = RecordingRunner { _, arguments, folder in
+            XCTAssertEqual(arguments.last, "dump-package")
+            let version = folder?.lastPathComponent == "Tools" ? "17.1" : "16.0"
+            return """
+                {"platforms":[{"platformName":"macos","version":"25.0"},{"platformName":"ios","version":"\(version)"}]}
+                """
+        }
+        let installer = Installer(directory: directory, runner: runner)
+        func check(_ name: String, _ version: String) throws {
+            let text = try generated(directory, "SwiftPodsDependencies/SwiftPodsDependencies-\(name)/Package.swift")
+            XCTAssertTrue(text.contains(".iOS(\"\(version)\")"), text)
+        }
+        _ = try installer.install(.init())
+        try check("App", "17.1")
+        try check("Plugin", "16.0")
+        XCTAssertEqual(runner.invocations.compactMap { $0.directory?.lastPathComponent }.sorted(), ["Kit", "Tools"])
+        try "IPHONEOS_DEPLOYMENT_TARGET = 15.4\n".write(
+            to: directory.appendingPathComponent("Shared.xcconfig"), atomically: true, encoding: .utf8)
+        XCTAssertEqual(try installer.install(.init()).projects.flatMap(\.changes), [])
+        try check("App", "15.4")
+        try check("Plugin", "15.4")
+        XCTAssertEqual(runner.invocations.count, 2)
+    }
+
+    func testMissingBaseWithRemoteSDKWarnsWithoutFetchingIt() throws {
+        let directory = try fixture("""
+            platform :ios, '15.0'
+            target 'App' do
+              spm 'https://example.com/Kit.git', '1.0.0'
+            end
+            """)
+        var edited = try project(directory)
+        let app = try XCTUnwrap(edited.nativeTargets.first { $0.name == "App" })
+        let reference = edited.put("user:base", ["isa": "PBXFileReference", "path": "App.xcconfig", "sourceTree": "SOURCE_ROOT"])
+        for id in edited.configurations(of: app.id).values { edited[id]!["baseConfigurationReference"] = .string(reference) }
+        try edited.save()
+        let runner = RecordingRunner()
+        var options = InstallOptions()
+        options.offline = true
+        let report = try Installer(directory: directory, runner: runner).install(options)
+        XCTAssertEqual(report.notes.filter { $0.contains("remote SDK") && $0.contains("rerun swiftpods install") }.count, 1)
+        XCTAssertTrue(runner.invocations.isEmpty)
     }
 
     func testDeploymentChecksLocalPackagesWithoutAnExistingResolvedFile() throws {
@@ -1448,15 +1549,19 @@ final class InstallerTests: XCTestCase {
             edited[id]!["baseConfigurationReference"] = "C00000000000000000000001"
         }
         try edited.save()
-        XCTAssertThrowsError(try installer(directory).install(InstallOptions())) {
-            XCTAssertTrue("\($0)".contains(#"#include? "../SwiftPods/Settings/App/App.xcconfig""#), "\($0)")
-        }
         let config = directory.appendingPathComponent("Config/App.xcconfig")
+        _ = try installer(directory).install(.init())
+        let composed = try project(directory)
+        for id in composed.configurations(of: composed.nativeTargets[0].id).values {
+            let reference = try XCTUnwrap(composed[id]?.string("baseConfigurationReference"))
+            let path = try XCTUnwrap(composed[reference]?.string("path"))
+            let text = try String(contentsOf: directory.appendingPathComponent(path), encoding: .utf8)
+            XCTAssertTrue(text.contains("#include \"../../../../../Config/App.xcconfig\""), text)
+            XCTAssertTrue(text.contains("#include \"../../App.xcconfig\""), text)
+        }
         try "#include \"Other.xcconfig\" // \"../SwiftPods/Settings/App/App.xcconfig\"\n"
             .write(to: config, atomically: true, encoding: .utf8)
-        XCTAssertThrowsError(try installer(directory).install(InstallOptions())) {
-            XCTAssertTrue("\($0)".contains("already uses"), "\($0)")
-        }
+        XCTAssertEqual(try installer(directory).install(.init()).projects.flatMap(\.changes), [])
         let real = directory.appendingPathComponent("Config/Real.xcconfig")
         try "#include? \"../SwiftPods/Settings/App/App.xcconfig\" /* SwiftPods */\nSDKROOT = iphoneos\n"
             .write(to: real, atomically: true, encoding: .utf8)
@@ -1468,13 +1573,12 @@ final class InstallerTests: XCTestCase {
             after[$0]?.string("baseConfigurationReference") == "C00000000000000000000001"
         })
 
-        // Application targets always need SwiftPods' platform-specific runtime search path, even without Podfile settings.
+        // A custom application base without a manual include also receives the runtime path.
         try FileManager.default.removeItem(at: config)
         try "SDKROOT = iphoneos\n".write(to: config, atomically: true, encoding: .utf8)
         try "target 'App' do\nend\n".write(to: directory.appendingPathComponent("Podfile"), atomically: true, encoding: .utf8)
-        XCTAssertThrowsError(try installer(directory).install(InstallOptions())) {
-            XCTAssertTrue("\($0)".contains(#"#include? "../SwiftPods/Settings/App/App.xcconfig""#), "\($0)")
-        }
+        _ = try installer(directory).install(.init())
+        XCTAssertEqual(try String(contentsOf: config, encoding: .utf8), "SDKROOT = iphoneos\n")
         try "#include? \"../SwiftPods/Settings/App/App.xcconfig\"\nSDKROOT = iphoneos\n"
             .write(to: config, atomically: true, encoding: .utf8)
         _ = try installer(directory).install(InstallOptions())
@@ -1666,12 +1770,13 @@ final class InstallerTests: XCTestCase {
         try edited.save()
 
         _ = try installer(directory).install(InstallOptions())
-        let manifest = try generated(directory, "SwiftPodsDependencies/Package.swift")
+        let root = directory.appendingPathComponent("SwiftPods/SwiftPodsDependencies")
+        let folders = try FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: nil)
+        XCTAssertEqual(folders.count, 2)
+        let manifest = try folders.map { try String(contentsOf: $0.appendingPathComponent("Package.swift"), encoding: .utf8) }.joined()
         XCTAssertTrue(manifest.contains(#".library(name: "SwiftPods-A-B""#), manifest)
         XCTAssertTrue(manifest.contains(#".library(name: "SwiftPods-A_B""#), manifest)
-        let source = directory.appendingPathComponent("SwiftPods/SwiftPodsDependencies/Sources")
-        let modules = try FileManager.default.contentsOfDirectory(atPath: source.path).sorted()
-        XCTAssertEqual(modules.count, 2)
-        XCTAssertNotEqual(modules[0].lowercased(), modules[1].lowercased())
+        let modules = try folders.flatMap { try FileManager.default.contentsOfDirectory(atPath: $0.appendingPathComponent("Sources").path) }
+        XCTAssertEqual(Set(modules.map { $0.lowercased() }).count, 4)
     }
 }

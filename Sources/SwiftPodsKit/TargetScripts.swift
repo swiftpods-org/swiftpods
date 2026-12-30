@@ -7,12 +7,9 @@ enum TargetScripts {
     static let directoryName = "Scripts"
     /// Checksums of the Podfile and its includes when they were installed.
     static let signatureFile = "Podfile.sha256"
-    /// Xcode does not add generated Swift package module maps to Clang's search path for static-library targets.
-    /// Their prepare phase publishes a target-scoped external module map here after package dependencies build.
+    /// Prepare publishes a target-scoped external module map here after package dependencies build.
     static let packageModuleSearchPath = "$(DERIVED_FILE_DIR)/SwiftPodsPackageModules"
     static let packageCompilerArguments = "@\"$(DERIVED_FILE_DIR)/SwiftPodsPackageModules/clang.rsp\""
-    /// SwiftPM's generated module maps. `OBJROOT`, not a path from `BUILD_DIR`, also holds them during archive.
-    private static let generatedPackageModuleMaps = "$(OBJROOT)/GeneratedModuleMaps$(EFFECTIVE_PLATFORM_NAME)"
     /// What a phase prints when its generated script is missing. It also identifies SwiftPods' own phases.
     static let notInstalledMessage = "SwiftPods is not installed. Run swiftpods install next to the Podfile."
 
@@ -60,6 +57,8 @@ enum TargetScripts {
     static let embedFrameworks = #"""
         frameworks="${TARGET_BUILD_DIR}/${FRAMEWORKS_FOLDER_PATH}"
         record="${DERIVED_FILE_DIR}/SwiftPodsEmbeddedFrameworks.txt"
+        stage=$(/usr/bin/mktemp -d "${TEMP_DIR}/SwiftPodsFrameworks.XXXXXX")
+        trap '/bin/rm -rf "$stage"' EXIT
         if [ -f "$record" ]; then
           while IFS= read -r name; do
             case "$name" in
@@ -68,7 +67,10 @@ enum TargetScripts {
                 continue
                 ;;
             esac
-            /bin/rm -rf "$frameworks/$name.framework"
+            if [ -d "$frameworks/$name.framework" ]; then
+              /bin/mv "$frameworks/$name.framework" "$stage/previous"
+              /bin/rm -rf "$stage/previous"
+            fi
           done < "$record"
         fi
         /bin/mkdir -p "${DERIVED_FILE_DIR}"
@@ -77,12 +79,13 @@ enum TargetScripts {
         embedded=1
         while [ "$embedded" = 1 ]; do
           embedded=0
-          for framework in "${TARGET_BUILD_DIR}/${EXECUTABLE_PATH}" "$frameworks"/*.framework; do
+          for framework in "${TARGET_BUILD_DIR}/${EXECUTABLE_PATH}" "$frameworks"/*.framework "$stage"/*.framework; do
             binary="$framework"
             [ -d "$framework" ] && binary="$framework/$(/usr/bin/basename "$framework" .framework)"
             [ -f "$binary" ] || continue
-            for name in $(/usr/bin/xcrun otool -L "$binary" | /usr/bin/sed -n 's|^[[:space:]]*@rpath/\([^/]*\)\.framework/.*|\1|p'); do
-              [ -d "$frameworks/$name.framework" ] && continue
+            linked=$(/usr/bin/xcrun otool -L "$binary")
+            for name in $(printf '%s\n' "$linked" | /usr/bin/sed -n 's|^[[:space:]]*@rpath/\([^/]*\)\.framework/.*|\1|p'); do
+              if [ -d "$frameworks/$name.framework" ] || [ -d "$stage/$name.framework" ]; then continue; fi
               source="${BUILT_PRODUCTS_DIR}/$name.framework"
               [ -d "$source" ] || source="${BUILT_PRODUCTS_DIR}/PackageFrameworks/$name.framework"
               if [ ! -d "$source" ]; then
@@ -94,27 +97,36 @@ enum TargetScripts {
               fi
               echo "SwiftPods: embedding $name.framework"
               /bin/mkdir -p "$frameworks"
-              /usr/bin/rsync -a --exclude Headers --exclude PrivateHeaders --exclude Modules "$source" "$frameworks/"
+              /usr/bin/rsync -a --exclude Headers --exclude PrivateHeaders --exclude Modules "$source" "$stage/"
               if [ -n "${EXPANDED_CODE_SIGN_IDENTITY}" ] && [ "${CODE_SIGNING_REQUIRED}" != NO ] && [ "${CODE_SIGNING_ALLOWED}" != NO ]; then
                 /usr/bin/codesign --force --sign "${EXPANDED_CODE_SIGN_IDENTITY}" ${OTHER_CODE_SIGN_FLAGS} \
-                  --preserve-metadata=identifier,entitlements "$frameworks/$name.framework"
+                  --preserve-metadata=identifier,entitlements "$stage/$name.framework"
               fi
-              echo "$name" >> "$record"
               embedded=1
             done
           done
         done
+        for framework in "$stage"/*.framework; do
+          [ -d "$framework" ] || continue
+          /bin/mv "$framework" "$frameworks/"
+          /usr/bin/basename "$framework" .framework >> "$record"
+        done
         """#
+
+    struct Embedding {
+        let products: [String]
+        let binaries: [String]
+    }
 
     /// One target's generated files, relative to its scripts directory.
     /// - Parameters:
     ///   - signed: the Podfile and its includes, relative to the Podfile's directory.
     ///   - resources: resource bundles to copy, relative to `$(SRCROOT)`.
-    ///   - embedsFrameworks: whether the target embeds a framework target of the Podfile.
+    ///   - embedding: native frameworks copied into this host and the SDKs they need.
     ///   - fileLists: contents of the scripts' input and output file lists, by the path the Podfile gives.
     static func files(
-        scripts: [ScriptPhase], resources: [String], embedsFrameworks: Bool = false, signed: [String], fileLists: [String: [String]],
-        packageModules: [String] = [], compileOnlyPackages: Bool = false, paths: Locations
+        scripts: [ScriptPhase], resources: [String], embedding: Embedding? = nil, signed: [String], fileLists: [String: [String]],
+        packageModuleBridge: Bool = false, paths: Locations
     ) -> [String: String] {
         var files: [String: String] = [:]
         var numbered: [(Int, ScriptPhase)] = []
@@ -143,7 +155,7 @@ enum TargetScripts {
             "  exit 1",
             "fi",
         ]
-        if compileOnlyPackages {
+        if packageModuleBridge {
             files["package-modules.swift"] = PackageModuleBridge.source + "\n"
             prepare += [
                 #"swiftpods_modules="${DERIVED_FILE_DIR}/SwiftPodsPackageModules""#,
@@ -157,21 +169,20 @@ enum TargetScripts {
                 #"fi"#,
                 #""$swiftpods_bridge/bridge" "${OBJROOT}/GeneratedModuleMaps${EFFECTIVE_PLATFORM_NAME}" "$swiftpods_modules" "${TEMP_DIR}/${PRODUCT_NAME}.DependencyStaticMetadataFileList" "${TEMP_DIR}/${PRODUCT_NAME}.DependencyMetadataFileList" "${OBJROOT}/XCBuildData""#,
             ]
-        } else if !packageModules.isEmpty {
-            prepare += packageModuleBridge(packageModules)
         }
         prepare += run(before)
         files["prepare.sh"] = prepare.joined(separator: "\n") + "\n"
-        let moduleMapInputs = compileOnlyPackages ? [
+        let moduleMapInputs = packageModuleBridge ? [
             "$(OBJROOT)/GeneratedModuleMaps$(EFFECTIVE_PLATFORM_NAME)",
             "$(TEMP_DIR)/$(PRODUCT_NAME).DependencyStaticMetadataFileList",
             "$(TEMP_DIR)/$(PRODUCT_NAME).DependencyMetadataFileList",
             "$(OBJROOT)/XCBuildData",
             "$(OBJROOT)/$(SWIFTPODS_PIF_CACHE_PREFIX_$(OBJROOT:file))XCBuildData/PIFCache",
             sourceRootFileListPath(join(paths.target, "package-modules.swift")),
-        ] : (packageModules.isEmpty ? [] : [generatedPackageModuleMaps])
-        let moduleMapOutputs = compileOnlyPackages ? [packageModuleSearchPath, packageModuleSearchPath + "/module.modulemap", packageModuleSearchPath + "/clang.rsp"] : (
-            packageModules.isEmpty ? [] : [packageModuleSearchPath + "/module.modulemap"])
+        ] : []
+        let moduleMapOutputs = packageModuleBridge ? [
+            packageModuleSearchPath, packageModuleSearchPath + "/module.modulemap", packageModuleSearchPath + "/clang.rsp",
+        ] : []
         files["prepare.inputs.xcfilelist"] = lines(
             [sourceRootFileListPath(join(paths.target, "prepare.sh")), sourceRootFileListPath(join(paths.generated, directoryName, signatureFile))]
                 + signed.map {
@@ -187,50 +198,34 @@ enum TargetScripts {
             finish += ["destination=\"${TARGET_BUILD_DIR}/${UNLOCALIZED_RESOURCES_FOLDER_PATH}\"", "/bin/mkdir -p \"$destination\""]
             finish += resources.map { "/usr/bin/rsync -a --delete \(sourceRootShellPath($0)) \"$destination/\"" }
         }
-        if embedsFrameworks { finish.append(embedFrameworks) }
+        var inputs: [String] = []
+        var outputs: [String] = []
+        if let embedding {
+            finish.append(embedFrameworks)
+            let folder = "$(TARGET_BUILD_DIR)/$(FRAMEWORKS_FOLDER_PATH)"
+            inputs.append("$(TARGET_BUILD_DIR)/$(EXECUTABLE_PATH)")
+            outputs.append("$(DERIVED_FILE_DIR)/SwiftPodsEmbeddedFrameworks.txt")
+            // A recursive input containing an output makes Xcode schedule Finish
+            // after itself. List individual frameworks when we publish any here.
+            if embedding.binaries.isEmpty {
+                inputs.append(folder)
+            } else {
+                inputs += embedding.products.map { folder + "/" + xcodeLiteral($0) }
+                inputs += embedding.binaries.map { "$(BUILT_PRODUCTS_DIR)/" + xcodeLiteral($0) }
+                outputs += embedding.binaries.map { folder + "/" + xcodeLiteral($0) }
+            }
+        }
         files["finish.sh"] = finish.joined(separator: "\n") + "\n"
         files["finish.inputs.xcfilelist"] = lines(
             [sourceRootFileListPath(join(paths.target, "finish.sh"))]
                 + after.map { sourceRootFileListPath(join(paths.target, "\($0.0).sh")) }
-                + declared(after, outputs: false) + resources.map(sourceRootFileListPath))
+                + declared(after, outputs: false) + resources.map(sourceRootFileListPath) + inputs)
         files["finish.outputs.xcfilelist"] = lines(
             declared(after, outputs: true)
                 + resources.map {
                     "$(TARGET_BUILD_DIR)/$(UNLOCALIZED_RESOURCES_FOLDER_PATH)/" + xcodeLiteral(($0 as NSString).lastPathComponent)
-                })
+                } + outputs)
         return files
-    }
-
-    /// Makes only the declared, linked package modules visible to Objective-C and Objective-C++ in static-library
-    /// targets. Binary products have no generated module map and are deliberately skipped.
-    private static func packageModuleBridge(_ modules: [String]) -> [String] {
-        var lines = [
-            #"swiftpods_module_maps="${OBJROOT}/GeneratedModuleMaps${EFFECTIVE_PLATFORM_NAME}""#,
-            #"swiftpods_modules="${DERIVED_FILE_DIR}/SwiftPodsPackageModules""#,
-            #"/bin/mkdir -p "$swiftpods_modules""#,
-            #"swiftpods_module_map=$(/usr/bin/mktemp "$swiftpods_modules/.module.modulemap.XXXXXX")"#,
-            #"trap '/bin/rm -f "$swiftpods_module_map"' EXIT HUP INT TERM"#,
-            #": > "$swiftpods_module_map""#,
-        ]
-        for module in modules {
-            lines += [
-                #"swiftpods_candidate="$swiftpods_module_maps"/"# + shellQuoted(module + ".modulemap"),
-                #"if [ -f "$swiftpods_candidate" ]; then"#,
-                #"  if /usr/bin/printf '%s' "$swiftpods_candidate" | LC_ALL=C /usr/bin/grep -q '[[:cntrl:]]'; then"#,
-                #"    echo "error: SwiftPods package module map path contains a control character" >&2"#,
-                #"    exit 1"#,
-                #"  fi"#,
-                #"  swiftpods_escaped=$(/usr/bin/printf '%s' "$swiftpods_candidate" | /usr/bin/sed 's/\\/\\\\/g; s/"/\\"/g')"#,
-                #"  /usr/bin/printf 'extern module %s "%s"\n' "# + shellQuoted(module) + #" "$swiftpods_escaped" >> "$swiftpods_module_map""#,
-                #"fi"#,
-            ]
-        }
-        lines += [
-            #"/bin/chmod 0644 "$swiftpods_module_map""#,
-            #"/bin/mv -f "$swiftpods_module_map" "$swiftpods_modules/module.modulemap""#,
-            #"trap - EXIT HUP INT TERM"#,
-        ]
-        return lines
     }
 
     /// An explicit diagnostic request prints only build metadata known not to

@@ -118,23 +118,50 @@ enum FrameworkRepair {
         }
     }
 
+    private static func firstSlice(_ header: Data) -> (count: UInt64, offset: UInt64, size: UInt64)? {
+        func number(_ offset: Int, _ width: Int) -> UInt64 {
+            header[offset..<offset + width].reduce(0) { $0 << 8 | UInt64($1) }
+        }
+        guard header.count >= 48 else { return nil }
+        switch number(0, 4) {
+        case 0xCAFE_BABE: return (number(4, 4), number(16, 4), number(20, 4))
+        case 0xCAFE_BABF: return (number(4, 4), number(16, 8), number(24, 8))
+        default: return nil
+        }
+    }
+
+    /// Only dynamic frameworks need a copy in the host app. A static archive
+    /// can have the same .framework layout and the same universal header.
+    static func dynamicFrameworks(in xcframework: URL) throws -> Set<String> {
+        var names = Set<String>()
+        for library in try libraries(of: xcframework) where library.path.hasSuffix(".framework") {
+            let folder = xcframework.appendingPathComponent(library.identifier).appendingPathComponent(library.path)
+            let binary = folder.appendingPathComponent(folder.deletingPathExtension().lastPathComponent)
+            guard !names.contains(folder.lastPathComponent),
+                try binary.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile == true,
+                let handle = try? FileHandle(forReadingFrom: binary) else { continue }
+            defer { try? handle.close() }
+            var header = try handle.read(upToCount: 48) ?? Data()
+            if let slice = firstSlice(header) {
+                try handle.seek(toOffset: slice.offset)
+                header = try handle.read(upToCount: 16) ?? Data()
+            }
+            // Apple Mach-O, little endian, MH_DYLIB.
+            if header.count >= 16, header.starts(with: [0xcf, 0xfa, 0xed, 0xfe]) || header.starts(with: [0xce, 0xfa, 0xed, 0xfe]),
+                header[12..<16].elementsEqual([6, 0, 0, 0]) {
+                names.insert(folder.lastPathComponent)
+            }
+        }
+        return names
+    }
+
     /// The offset and size of the only slice of a universal binary when that slice is a static archive.
     private static func singleArchitectureStaticArchive(_ binary: URL) throws -> (offset: UInt64, size: UInt64)? {
         guard let handle = try? FileHandle(forReadingFrom: binary) else { return nil }
         defer { try? handle.close() }
-        let header = try handle.read(upToCount: 48) ?? Data()
-        func number(_ offset: Int, _ width: Int) -> UInt64 {
-            header[offset..<offset + width].reduce(0) { $0 << 8 | UInt64($1) }
-        }
-        guard header.count >= 48, number(4, 4) == 1 else { return nil }
-        let slice: (offset: UInt64, size: UInt64)
-        switch number(0, 4) {
-        case 0xCAFE_BABE: slice = (number(16, 4), number(20, 4))
-        case 0xCAFE_BABF: slice = (number(16, 8), number(24, 8))
-        default: return nil
-        }
+        guard let slice = firstSlice(try handle.read(upToCount: 48) ?? Data()), slice.count == 1 else { return nil }
         try handle.seek(toOffset: slice.offset)
-        return try handle.read(upToCount: 8) == Data("!<arch>\n".utf8) ? slice : nil
+        return try handle.read(upToCount: 8) == Data("!<arch>\n".utf8) ? (slice.offset, slice.size) : nil
     }
 
     /// Extracts the only architecture of a universal binary when it is a static archive.

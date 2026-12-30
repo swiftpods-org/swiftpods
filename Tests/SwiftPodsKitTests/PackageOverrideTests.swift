@@ -206,7 +206,9 @@ final class PackageOverrideTests: XCTestCase {
         XCTAssertEqual(lock.pinnedOverrides.first?.metadataPaths, [".swiftpm", ".swiftpm/xcode", scheme])
         let project = directory.appendingPathComponent("App.xcodeproj/project.pbxproj")
         let written = try String(contentsOf: project, encoding: .utf8)
-        XCTAssertTrue(written.contains("SwiftPods/Overrides/overridekit"))
+        XCTAssertFalse(written.contains("SwiftPods/Overrides/overridekit"))
+        let manifest = directory.appendingPathComponent("SwiftPods/SwiftPodsDependencies/SwiftPodsDependencies-App/Package.swift")
+        XCTAssertTrue(try String(contentsOf: manifest, encoding: .utf8).contains(#".package(path: "../../Overrides/overridekit")"#))
         XCTAssertFalse(written.contains("productName = OverrideKit;"))
 
         let before = try FileManager.default.attributesOfItem(atPath: output.path)[.systemFileNumber] as? NSNumber
@@ -252,8 +254,9 @@ final class PackageOverrideTests: XCTestCase {
         try write(podfile(revision, submodules: true).replacingOccurrences(
             of: "submodules: true", with: "submodules: true, products: ['OverrideKit']"),
             to: directory.appendingPathComponent("Podfile"))
-        _ = try installer.install(offline)
-        XCTAssertTrue(try String(contentsOf: project, encoding: .utf8).contains("productName = OverrideKit;"))
+        XCTAssertEqual(try installer.install(offline).projects.flatMap(\.changes), [])
+        XCTAssertEqual(try String(contentsOf: project, encoding: .utf8), written)
+        XCTAssertTrue(try String(contentsOf: manifest, encoding: .utf8).contains(#".product(name: "OverrideKit", package: "overridekit")"#))
         _ = try installer.deintegrate()
         XCTAssertFalse(FileManager.default.fileExists(atPath: output.path))
         XCTAssertFalse(try String(contentsOf: project, encoding: .utf8).contains("SwiftPods/Overrides"))

@@ -2,7 +2,7 @@ import Foundation
 import SwiftPodsKit
 import SwiftPodsManifest
 
-let version = "0.3.18"
+let version = "0.3.19"
 
 let help = """
     SwiftPods \(version): Swift packages and binary SDKs for Xcode projects, declared in a Podfile.
@@ -10,12 +10,13 @@ let help = """
     Usage: swiftpods <command> [options]
 
     Commands:
-      install       Write the Podfile's declarations into the Xcode projects
+      install       Integrate targets and generate their dependency packages
         --deployment  Verify frozen locks and any materialized package overrides
         --resolve     Resolve packages with Xcode afterwards (deployment remains frozen)
         --adopt       Manage package references that were added without SwiftPods
         --offline     Use cached binary archives, catalogs and override commits only
         --update-sources  Refresh unpinned catalogs and update SwiftPods.lock (non-deployment only)
+      update        Refresh catalogs and update declared package ranges and branches with Xcode
       deintegrate   Remove everything SwiftPods added
         --cocoapods   Also remove a CocoaPods or SwiftPods 0.1 integration
       check         Read the Podfile and show what each target gets
@@ -45,7 +46,7 @@ func output(_ value: some Encodable) throws {
 }
 
 func printReport(_ report: InstallReport) {
-    for note in report.notes { print("note: " + note) }
+    for note in report.notes { print(note.hasPrefix("warning: ") ? note : "note: " + note) }
     for project in report.projects {
         if project.changes.isEmpty {
             print("\(project.project): up to date")
@@ -132,6 +133,7 @@ func run(_ arguments: [String]) throws {
     }
     let allowed: [String: Set<String>] = [
         "install": ["--deployment", "--resolve", "--adopt", "--offline", "--update-sources", "--allow-external-file-lists"], "deintegrate": ["--cocoapods"],
+        "update": ["--adopt", "--resolve", "--allow-external-file-lists"],
         "check": ["--update-sources", "--offline"], "search": ["--update-sources"], "catalog": [], "version": [], "help": [],
     ]
     let operandCounts: [String: ClosedRange<Int>] = ["search": 1...1, "catalog": 1...2]
@@ -145,18 +147,19 @@ func run(_ arguments: [String]) throws {
         throw Usage(description: "Unexpected arguments for `\(command)`. Run `swiftpods help`.")
     }
     if source != nil && command != "search" { throw Usage(description: "--source applies to `search`") }
-    if project != nil && !["install", "deintegrate"].contains(command) {
-        throw Usage(description: "--project applies to `install` and `deintegrate`")
+    if project != nil && !["install", "update", "deintegrate"].contains(command) {
+        throw Usage(description: "--project applies to `install`, `update` and `deintegrate`")
     }
     let installer = Installer(directory: directory, project: project)
     switch command {
-    case "install":
+    case "install", "update":
         var options = InstallOptions()
         options.deployment = flags.contains("--deployment")
         options.resolve = flags.contains("--resolve")
+        options.updatePackages = command == "update"
         options.adopt = flags.contains("--adopt")
         options.offline = flags.contains("--offline")
-        options.updateSources = flags.contains("--update-sources")
+        options.updateSources = command == "update" || flags.contains("--update-sources")
         options.allowExternalFileLists = flags.contains("--allow-external-file-lists")
         let report = try installer.install(options)
         if json { try output(report) } else { printReport(report) }
@@ -198,7 +201,7 @@ func run(_ arguments: [String]) throws {
     default:
         print(help)
     }
-    if command != "install" && command != "deintegrate" { Interruption.endIfReceived() }
+    if !["install", "update", "deintegrate"].contains(command) { Interruption.endIfReceived() }
 }
 
 Interruption.install()

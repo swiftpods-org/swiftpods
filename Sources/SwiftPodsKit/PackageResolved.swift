@@ -57,6 +57,33 @@ struct PackageResolved {
         }
     }
 
+    /// Unlock only declared, movable requirements. Keep unrelated project pins,
+    /// registry entries and unknown fields in the input passed to Xcode.
+    static func unlocking(_ locations: Set<String>, in data: Data, file: URL) throws -> Data {
+        guard var root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+            let schema = root["version"] as? Int, (1...3).contains(schema)
+        else { throw SwiftPodsError("Invalid or unsupported Package.resolved", file: file.path) }
+        let legacy = schema == 1
+        guard var container = legacy ? root["object"] as? [String: Any] : root,
+            let pins = container["pins"] as? [[String: Any]] else {
+            throw SwiftPodsError("Package.resolved has no pin list", file: file.path)
+        }
+        let retained = pins.filter { pin in
+            if let kind = pin["kind"] as? String, kind != "remoteSourceControl", kind != "localSourceControl" { return true }
+            guard let url = pin[legacy ? "repositoryURL" : "location"] as? String else { return true }
+            return !locations.contains(PackageLocation.fetchIdentity(url))
+        }
+        guard retained.count != pins.count else { return data }
+        if legacy {
+            container["pins"] = retained
+            root["object"] = container
+        } else {
+            root["pins"] = retained
+            root["originHash"] = nil
+        }
+        return try JSONSerialization.data(withJSONObject: root, options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes])
+    }
+
     /// What keeps the pins from satisfying the Podfile's packages.
     func problems(for packages: [Package]) -> [String] {
         let pinsByOrigin = Dictionary(grouping: pins) { PackageLocation.fetchIdentity($0.location) }
