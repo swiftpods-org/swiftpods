@@ -8,10 +8,12 @@ External Dependency Manager (EDM4U).
 
 ## Setup
 
-1. Add the package to `Packages/manifest.json`:
+1. Add the package to the `dependencies` object in `Packages/manifest.json`.
+   Use the [source release tag](https://github.com/swiftpods-org/swiftpods/releases/latest)
+   that matches the CLI version on your build machines.
 
    ```json
-   "org.swiftpods.unity": "https://github.com/swiftpods-org/swiftpods.git?path=Unity#v0.3.11"
+   "org.swiftpods.unity": "https://github.com/swiftpods-org/swiftpods.git?path=Unity#v0.3.19"
    ```
 
    Commit Unity's `Packages/packages-lock.json`; it records the exact Git

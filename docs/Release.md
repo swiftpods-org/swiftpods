@@ -83,7 +83,8 @@ downloaded signed executable through a verified installation.
    (`let version = "X.Y.Z"`). It is the only version source; `Unity/package.json`
    repeats it, and a test keeps the two equal. Update the path gem's version in
    `Gemfile.lock` (including its checksum entry), preserving remote gem pins.
-   Merge to `main`.
+   For a stable release, also refresh the example tags in
+   [Fastlane](Fastlane.md) and [Unity](Unity.md). Merge to `main`.
 2. When Build SwiftPods has passed for that commit, create an annotated tag and
    push it: `git tag -a vX.Y.Z COMMIT -m 'SwiftPods X.Y.Z' && git push origin vX.Y.Z`.
    The Fastlane plugin push build also runs for every commit, since the release

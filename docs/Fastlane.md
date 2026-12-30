@@ -4,12 +4,14 @@ The `fastlane-plugin-swiftpods` plugin runs `swiftpods install` from a lane. It
 installs the SwiftPods release pinned in the plugin version once per machine,
 verified by its release manifest checksum, so CI needs no separate setup step.
 
-Add it to `fastlane/Pluginfile`, pinned to a release tag:
+Add the plugin to `fastlane/Pluginfile`. This example pins SwiftPods 0.3.19.
+The [downloads page](https://swiftpods.org/downloads/#fastlane) shows the
+Pluginfile entry for the latest stable release.
 
 ```ruby
 gem 'fastlane-plugin-swiftpods',
     git: 'https://github.com/swiftpods-org/swiftpods.git',
-    tag: 'fastlane-v0.3.11'
+    tag: 'fastlane-v0.3.19'
 ```
 
 Run Bundler once and commit `Gemfile.lock`: the tag selects the release, while
