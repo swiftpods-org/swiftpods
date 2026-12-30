@@ -122,6 +122,13 @@ If that build run's artifacts have expired, rerun `Build SwiftPods` for the
 same exact commit; the release fails closed instead of recompiling different
 release bytes.
 
+If GitHub cannot allocate an Apple Silicon runner after both native builds
+passed, dispatch `Release SwiftPods` from `main` for the existing version
+with `intel_postbuild` enabled. Separate Intel Macs sign and verify each
+archive. The original build identity, independent notarization checks and
+both architecture requirements stay in force. Assembly also runs on Intel.
+The option defaults to off and does not change the integration builds.
+
 Published versions are immutable: a release or its tag is never replaced. The
 repository-level GitHub **Immutable releases** setting is mandatory; publication
 fails closed unless the Releases API reports `immutable: true`, and the workflow

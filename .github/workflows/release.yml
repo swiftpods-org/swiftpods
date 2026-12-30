@@ -7,6 +7,10 @@ on:
       version:
         description: Existing tag version without v
         required: true
+      intel_postbuild:
+        description: Use Intel Macs to sign, verify and assemble both previously built architectures
+        type: boolean
+        default: false
 permissions:
   contents: read
 concurrency:
@@ -145,7 +149,9 @@ jobs:
       fail-fast: false
       matrix:
         runner: [macos-15, macos-15-intel]
-    runs-on: ${{ matrix.runner }}
+    # matrix.runner identifies the original build and its provenance. These
+    # jobs never execute the binary, so the signing host can be different.
+    runs-on: ${{ inputs.intel_postbuild && 'macos-15-intel' || matrix.runner }}
     timeout-minutes: 60
     environment: release-signing
     permissions:
@@ -256,7 +262,7 @@ jobs:
       fail-fast: false
       matrix:
         runner: [macos-15, macos-15-intel]
-    runs-on: ${{ matrix.runner }}
+    runs-on: ${{ inputs.intel_postbuild && 'macos-15-intel' || matrix.runner }}
     timeout-minutes: 60
     environment: release-notarization-verification
     permissions:
@@ -310,7 +316,7 @@ jobs:
       fail-fast: false
       matrix:
         runner: [macos-15, macos-15-intel]
-    runs-on: ${{ matrix.runner }}
+    runs-on: ${{ inputs.intel_postbuild && 'macos-15-intel' || matrix.runner }}
     timeout-minutes: 60
     permissions:
       contents: read
@@ -374,7 +380,7 @@ jobs:
   assemble:
     needs: [metadata, build, verify-notarization, verify-signed]
     if: needs.metadata.outputs.published != 'true'
-    runs-on: macos-15
+    runs-on: ${{ inputs.intel_postbuild && 'macos-15-intel' || 'macos-15' }}
     outputs:
       manifest-sha256: ${{ steps.validate.outputs.manifest-sha256 }}
     steps:

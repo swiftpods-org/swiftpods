@@ -51,6 +51,25 @@ class WorkflowSecurityTests(unittest.TestCase):
             workflow,
         )
 
+    def test_intel_postbuild_changes_only_the_release_hosts(self):
+        workflows = ROOT / ".github/workflows"
+        release = (workflows / "release.yml").read_text()
+        option = release.split("      intel_postbuild:", 1)[1].split("\npermissions:", 1)[0]
+        self.assertIn("type: boolean", option)
+        self.assertIn("default: false", option)
+        self.assertNotIn("intel_postbuild", (workflows / "build.yml").read_text())
+        hosts = [line.strip() for line in release.splitlines() if "inputs.intel_postbuild" in line]
+        self.assertEqual(
+            hosts,
+            ["runs-on: ${{ inputs.intel_postbuild && 'macos-15-intel' || matrix.runner }}"] * 3
+            + ["runs-on: ${{ inputs.intel_postbuild && 'macos-15-intel' || 'macos-15' }}"],
+        )
+        for job in ("build", "verify-notarization", "verify-signed"):
+            body = re.split(r"\n  [a-z-]+:\n", release.split(f"\n  {job}:\n", 1)[1], maxsplit=1)[0]
+            self.assertIn("runner: [macos-15, macos-15-intel]", body)
+            self.assertIn("name: release-${{ matrix.runner }}", body)
+        self.assertIn("EXPECTED_RUNNER: ${{ matrix.runner }}", release)
+
     def test_build_verifies_the_packaged_version_without_running_smoke_tests(self):
         workflow = (ROOT / ".github/workflows/build.yml").read_text()
         package = workflow.index("python3 -m scripts.package --destination")
